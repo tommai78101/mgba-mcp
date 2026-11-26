@@ -8,3 +8,13 @@ build/
 tmp/
 *.log
 .venv/
+
+# Private folders
+build-win64/
+rom/
+lua/
+bios/
+
+# Private files
+mGBA.exe
+*.md
