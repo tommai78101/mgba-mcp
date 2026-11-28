@@ -1,0 +1,39 @@
+{
+  "_comment": "mgba-mcp server attach config (D9). Paste into your MCP client's server list. The server speaks MCP over stdio; every emulator call cold-boots mGBA and returns in N/60 seconds of real time plus ~2-4s startup.",
+  "_to_devs": "Please update the template to your local configurations."
+
+  "mcpServers": {
+    "mgba-mcp": {
+      "command": "%%PYTHON_PATH%%",
+      "args": ["-m", "mgba_mcp.server"],
+      "cwd": "%%MGBA_MCP_DIRECTORY_PATH%%",
+      "env": {
+        "_comment_env": "all three optional; shown for explicitness / remote-machine flexibility",
+        "MGBA_MCP_MGBA": "%%MGBA_EXE_PATH%%",
+        "MGBA_MCP_BIOS": "%%GBA_BIOS_PATH%%",
+        "SDL_AUDIODRIVER": "dummy"
+      }
+    }
+  },
+
+  "_tools_summary": {
+    "mgba_run": "N frames + one normalized 240x160 PNG (cold boot)",
+    "mgba_read_memory": "bytes at GBA core addresses",
+    "mgba_read_range": "contiguous core range via fast readRange (max 8192 B); cartridge core addr = file-linear from 0x08000000",
+    "mgba_dump_oam": "all 40 GBA OAM sprite objects (movement verification per PLAN §13.7)",
+    "mgba_dump_entities": "WRAM entity hints at caller-supplied base (boss flag optional, default OFF)",
+    "mgba_run_lua": "custom Lua with json/write_output/mgba_mcp_finish helpers",
+    "mgba_xxd": "offline ROM hex dump; disassemble = GB/LR35902 only (auto-rejects GBA images)",
+    "mgba_search_bytes": "offline byte-pattern search in the ROM file",
+    "mgba_run_sequence": "capture run: up to 5 periodic screenshots + OAM freeze detection",
+    "mgba_save_slot": "save core state to mGBA slot 0-9 (<rom>.ss<n>; persists across cold boots)",
+    "mgba_load_slot": "load core state from slot, optional byte readback"
+  },
+
+  "_known_limits_final_build": [
+    "No input injection (all emu key methods dead in this binary) - use OS-level SendInput for gameplay",
+    "No frame-advance API (step/runFrame dead) - real-time pacing: N frames = N/60 s wall clock",
+    "File-based savestates corrupt (use slots instead)",
+    "mGBA writes <rom>.ss<n> next to the ROM and its own config to %APPDATA%\\mGBA"
+  ]
+}

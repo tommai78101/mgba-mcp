@@ -1,78 +1,127 @@
-"""mGBA emulator wrapper for headless operation.
+"""mGBA emulator wrapper for headless operation (Windows-first, GBA-focused).
 
-Uses a watchdog pattern since emu:quit() doesn't reliably terminate mGBA.
-Scripts write a DONE marker file when complete, and we kill the process.
+Architecture (kept by design, D3 — see PLAN.md §3/§12.3):
+  * Per-call cold boot: mGBA.exe <rom> [-b bios] --script script.lua -l 0
+  * Generated Lua writes marker files; Python polls and then kills the process tree
+    (emu:quit() is unreliable). mGBA prints nothing to console in any scenario (V11),
+    so diagnostics are engineered via markers + timing + exit code.
+
+Markers / classification (W2):
+  SCRIPT_LOADED — script top level executed (first statement of every template).
+                  Absent by deadline ⇒ "script-failed-silent" (silent load failure, V12/V19).
+  DONE          — work complete (mgba_mcp_finish(), done-flag guarded, V5).
+                  Script loaded but no DONE by timeout ⇒ "core-idle-or-timeout"
+                  (bad/corrupt ROM leaves the core idle: frames never advance, V11).
+
+Final-build API constraints honored in every template (V8/V17/V18 — IRON RULE D5):
+  * WORKING: read8/16/32, write8/16/32, screenshot, reset, readRange(addr,len),
+    saveStateSlot/loadStateSlot.
+  * DEAD ("invoking failed" kills the callback SILENTLY — never called here): all input
+    methods (setKeys/addKey/clearKeys/getKeys/getKey), step/runFrame, getGameTitle/
+    getGameCode/platform/currentFrame.
+
+Lua pitfalls baked into template style:
+  * a function body may NOT begin with an expression statement (p2 lesson);
+  * no chained comparisons — unary `not` binds tighter than comparison (p5 lesson);
+  * done-flag guard on frame callbacks (V5);
+  * JSON is emitted via the vendored json codec (lua/json.lua, copied into scratch),
+    never by hand-rolled string concatenation.
+
+Paths (R1): scratch runs under <root>\\tmp\\mgba-mcp-runs\\. mGBA writes slot states next
+to the ROM (<rom>.ss<n>) — inside root for our default ROM (V20).
 """
+
+from __future__ import annotations
 
 import json
 import os
-import signal
+import shutil
 import subprocess
-import tempfile
+import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
+IS_WINDOWS = sys.platform == "win32"
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]  # src/mgba_mcp/emulator.py → repo root
+DEFAULT_MGBA_PATH = PROJECT_ROOT / "build-win64" / "mGBA.exe"
+DEFAULT_BIOS_PATH = PROJECT_ROOT / "bios" / "gba_bios.bin"
+JSON_CODEC = PROJECT_ROOT / "lua" / "json.lua"
+SCRATCH_ROOT = Path(os.environ.get("MGBA_MCP_SCRATCH", str(PROJECT_ROOT / "tmp" / "mgba-mcp-runs")))
+
+SCRIPT_LOADED_DEADLINE_S = 15.0  # top-level Lua normally precedes the first frame; observed startup
+                                 # variance up to ~13 s (p3) ⇒ keep a margin above worst case
+DEFAULT_TIMEOUT_S = 60
+READ_RANGE_MAX = 8192            # readRange is fast (V18); per-byte era is over
+DUMP_RAM_MAX = 1048576           # 1 MiB max region dump (PLAN_A A1)
+
+
+def find_mgba() -> Path:
+    """Binary discovery (W1): env MGBA_MCP_MGBA > <root>\\build-win64\\mGBA.exe > PATH candidates."""
+    env = os.environ.get("MGBA_MCP_MGBA")
+    if env:
+        p = Path(env)
+        if not p.exists():
+            raise FileNotFoundError(f"MGBA_MCP_MGBA set but missing: {p}")
+        return p
+    if DEFAULT_MGBA_PATH.exists():
+        return DEFAULT_MGBA_PATH
+    for cand in ("mGBA.exe", "mgba-sdl.exe", "mgba-qt"):
+        found = shutil.which(cand)
+        if found:
+            return Path(found)
+    raise FileNotFoundError(
+        f"no mGBA binary found (looked at {DEFAULT_MGBA_PATH} and PATH); set MGBA_MCP_MGBA")
+
+
+def find_bios() -> Optional[Path]:
+    """V15 rule: pass -b <authentic BIOS> in all automated launches. Env override; 'off' disables."""
+    env = os.environ.get("MGBA_MCP_BIOS")
+    if env is not None:
+        if env.lower() in ("off", "none", ""):
+            return None
+        p = Path(env)
+        return p if p.exists() else None
+    return DEFAULT_BIOS_PATH if DEFAULT_BIOS_PATH.exists() else None
+
 
 def validate_and_normalize_png(data: bytes) -> tuple[bytes | None, str]:
-    """Validate and normalize PNG data for Claude API compatibility.
+    """Validate and normalize PNG data for LLM-API compatibility (unchanged from v0.1).
 
-    Returns:
-        (normalized_png_bytes, error_message) - bytes is None if invalid
-
-    Checks:
-    1. PNG signature (8 bytes)
-    2. IHDR chunk exists and is valid
-    3. IEND chunk exists at the end
-    4. Image can be decoded by PIL (catches corruption)
-    5. Dimensions are within expected Game Boy bounds
-
-    Normalization:
-    - Converts palette/grayscale to RGB for consistent API handling
-    - Re-encodes to ensure clean PNG structure
+    Returns (normalized_png_bytes_or_None, error_message).
+    Checks signature/IHDR/IEND, decodes via PIL, re-encodes as RGB PNG.
     """
     if len(data) < 57:  # Minimum PNG: 8 (sig) + 25 (IHDR) + 12 (IEND) + some IDAT
         return None, f"PNG too small: {len(data)} bytes"
 
-    # Check PNG signature
     png_signature = b'\x89PNG\r\n\x1a\n'
     if data[:8] != png_signature:
         return None, "Invalid PNG signature"
-
-    # Check for IEND chunk at end (last 12 bytes: 4 length + 4 type + 4 CRC)
-    # IEND has 0 length, so last 12 bytes should be: 00 00 00 00 IEND <crc>
+    # IEND has length 0: last 12 bytes are 00 00 00 00 | IEND | <crc>
     if data[-12:-8] != b'\x00\x00\x00\x00' or data[-8:-4] != b'IEND':
         return None, "Missing or invalid IEND chunk"
 
-    # Try to actually decode and normalize the image with PIL
     try:
         from io import BytesIO
         from PIL import Image
 
         img = Image.open(BytesIO(data))
-        img.load()  # Force full decode
+        img.load()  # force full decode (catches corruption)
 
-        # Check dimensions - GB/GBC is 160x144, GBA is 240x160
         width, height = img.size
         if width < 10 or height < 10:
             return None, f"Image too small: {width}x{height}"
         if width > 500 or height > 500:
             return None, f"Image too large: {width}x{height}"
 
-        # Convert to RGB to ensure Claude API compatibility
-        # (handles palette mode, grayscale, etc.)
         if img.mode != 'RGB':
             img = img.convert('RGB')
-
-        # Re-encode as PNG
         output = BytesIO()
         img.save(output, format='PNG', optimize=True)
         return output.getvalue(), ""
-
     except ImportError:
-        # PIL not available, return original data with warning
-        import sys
         print("Warning: PIL not available for PNG normalization", file=sys.stderr)
         return data, ""
     except Exception as e:
@@ -81,610 +130,697 @@ def validate_and_normalize_png(data: bytes) -> tuple[bytes | None, str]:
 
 @dataclass
 class EmulatorResult:
-    """Result from running the emulator."""
+    """Result of one mGBA invocation (W2: rich diagnostics in `output` + `error_class`)."""
     success: bool
-    screenshot: Optional[bytes] = None
-    output: Optional[str] = None
-    error: Optional[str] = None
-    data: Optional[dict] = None
+    screenshot: Optional[bytes] = None          # normalized PNG bytes, if the script captured one
+    data: Optional[dict] = None                 # parsed output.json
+    error: Optional[str] = None                 # human-readable failure text (None on success)
+    error_class: Optional[str] = None           # rom-missing | bad-args | spawn-failed
+                                                # | process-exited-early | script-failed-silent
+                                                # | core-idle-or-timeout | png-invalid
+    output: str = ""                            # diagnostics: cmd, markers, timings, exit code
+    exit_code: Optional[int] = None             # post-kill code (informational; we always kill)
+    duration_s: float = 0.0
+    scratch_dir: Optional[str] = None           # run dir (script.lua; screenshot_N.png for seq)
 
 
-class MGBAEmulator:
-    """Wrapper for mGBA-qt headless operation via Lua scripts.
+# ── Lua template plumbing ────────────────────────────────────────────────────
 
-    Uses watchdog pattern: scripts write a DONE file when complete,
-    then we forcefully terminate the process since emu:quit() is unreliable.
-    """
+def _lua_hex(x: int) -> str:
+    """Render a Python int as a Lua hex literal (addresses are non-negative core addresses)."""
+    if x < 0:
+        raise ValueError(f"negative address not supported: {x}")
+    return f"0x{x:X}"
 
-    def __init__(self, mgba_path: str = "mgba-qt", use_xvfb: bool = True):
-        self.mgba_path = mgba_path
-        self.use_xvfb = use_xvfb
-        self.temp_dir = Path(tempfile.mkdtemp(prefix="mgba_mcp_"))
-        self._done_marker = "MGBA_SCRIPT_DONE"
 
-    def _kill_process_tree(self, proc: subprocess.Popen):
-        """Kill process and all children (handles xvfb-run wrapper)."""
-        try:
-            # Try SIGTERM first
-            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-            time.sleep(0.2)
-        except (ProcessLookupError, PermissionError):
-            pass
+_PREAMBLE = """\
+-- generated by mgba_mcp __TOOL__ @ __TS__
+local json = require("json")
 
-        try:
-            # Force kill if still running
-            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
-
-        # Also try direct kill
-        try:
-            proc.kill()
-        except (ProcessLookupError, PermissionError):
-            pass
-
-    def _run_with_lua(
-        self,
-        rom_path: str,
-        lua_script: str,
-        savestate_path: Optional[str] = None,
-        timeout: int = 30,
-    ) -> EmulatorResult:
-        """Run mGBA with a Lua script and return results.
-
-        Uses watchdog pattern: polls for DONE marker file, then kills process.
-        """
-        # Convert paths to absolute (subprocess runs in temp_dir)
-        rom_path = str(Path(rom_path).resolve())
-        if savestate_path:
-            savestate_path = str(Path(savestate_path).resolve())
-
-        # Clean up any previous run
-        done_file = self.temp_dir / "DONE"
-        if done_file.exists():
-            done_file.unlink()
-        for f in ["screenshot.png", "output.json"]:
-            p = self.temp_dir / f
-            if p.exists():
-                p.unlink()
-
-        # Write Lua script to temp file
-        lua_file = self.temp_dir / "script.lua"
-        lua_file.write_text(lua_script)
-
-        # Build command
-        cmd = []
-        if self.use_xvfb:
-            cmd.extend(["xvfb-run", "-a"])
-
-        cmd.extend([self.mgba_path, rom_path])
-
-        if savestate_path:
-            cmd.extend(["-t", savestate_path])
-
-        cmd.extend(["--script", str(lua_file), "-l", "0"])
-
-        try:
-            # Disable audio to prevent sound leakage in headless mode
-            env = os.environ.copy()
-            env["SDL_AUDIODRIVER"] = "dummy"
-
-            # Remove display variables so xvfb-run creates its own virtual display
-            # Otherwise mgba-qt will try to use the user's display
-            if self.use_xvfb:
-                # Remove X11 display
-                if "DISPLAY" in env:
-                    del env["DISPLAY"]
-                # Remove Wayland display (Qt prefers Wayland if available)
-                if "WAYLAND_DISPLAY" in env:
-                    del env["WAYLAND_DISPLAY"]
-                # Force Qt to use X11 (xcb) platform, not Wayland
-                env["QT_QPA_PLATFORM"] = "xcb"
-
-            # Start process in new process group for clean kill
-            proc = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                cwd=str(self.temp_dir),
-                start_new_session=True,
-                env=env,
-            )
-
-            # Poll for DONE file or timeout
-            start_time = time.time()
-            poll_interval = 0.1  # 100ms
-
-            while time.time() - start_time < timeout:
-                # Check if script wrote DONE marker
-                if done_file.exists():
-                    # Give script time to finish writing and flushing files
-                    # mGBA screenshot can be slow to flush
-                    time.sleep(0.5)
-                    # Double-check screenshot file is stable (not still being written)
-                    screenshot_path = self.temp_dir / "screenshot.png"
-                    if screenshot_path.exists():
-                        size1 = screenshot_path.stat().st_size
-                        time.sleep(0.1)
-                        size2 = screenshot_path.stat().st_size
-                        if size1 != size2:
-                            # File still growing, wait more
-                            time.sleep(0.5)
-                    break
-
-                # Check if process died
-                if proc.poll() is not None:
-                    break
-
-                time.sleep(poll_interval)
-
-            # Kill the process (emu:quit() doesn't work reliably)
-            self._kill_process_tree(proc)
-
-            # Collect output files
-            screenshot_path = self.temp_dir / "screenshot.png"
-            output_path = self.temp_dir / "output.json"
-
-            screenshot = None
-            if screenshot_path.exists():
-                screenshot_data = screenshot_path.read_bytes()
-                # Validate and normalize PNG for Claude API compatibility
-                normalized_data, error_msg = validate_and_normalize_png(screenshot_data)
-                if normalized_data:
-                    screenshot = normalized_data
-                else:
-                    # Log validation failure for debugging
-                    import sys
-                    print(f"PNG validation failed: {error_msg} (size={len(screenshot_data)})", file=sys.stderr)
-
-            output_data = None
-            if output_path.exists():
-                try:
-                    output_data = json.loads(output_path.read_text())
-                except json.JSONDecodeError:
-                    pass
-
-            # Success if we got expected output
-            if screenshot or output_data or done_file.exists():
-                return EmulatorResult(
-                    success=True,
-                    screenshot=screenshot,
-                    data=output_data,
-                )
-
-            return EmulatorResult(
-                success=False,
-                error=f"Emulator timed out after {timeout}s without producing output",
-            )
-
-        except Exception as e:
-            return EmulatorResult(
-                success=False,
-                error=str(e),
-            )
-
-    def run_frames(
-        self,
-        rom_path: str,
-        frames: int = 60,
-        savestate_path: Optional[str] = None,
-        screenshot: bool = True,
-    ) -> EmulatorResult:
-        """Run emulator for specified number of frames."""
-        lua_script = f"""
-local frame = 0
-local target_frames = {frames}
-local take_screenshot = {'true' if screenshot else 'false'}
-
-callbacks:add("frame", function()
-    frame = frame + 1
-    if frame >= target_frames then
-        if take_screenshot then
-            emu:screenshot("screenshot.png")
-        end
-        -- Write DONE marker (emu:quit() is unreliable)
-        local f = io.open("DONE", "w")
-        if f then f:write("OK"); f:close() end
-    end
-end)
-"""
-        return self._run_with_lua(rom_path, lua_script, savestate_path)
-
-    def read_memory(
-        self,
-        rom_path: str,
-        addresses: list[int],
-        savestate_path: Optional[str] = None,
-        frames_before_read: int = 60,
-    ) -> EmulatorResult:
-        """Read memory at specified addresses."""
-        addr_list = ", ".join(f"0x{a:04X}" for a in addresses)
-        lua_script = f"""
-local frame = 0
-local addresses = {{{addr_list}}}
-
-callbacks:add("frame", function()
-    frame = frame + 1
-    if frame >= {frames_before_read} then
-        local f = io.open("output.json", "w")
-        if f then
-            f:write('{{')
-            for i, addr in ipairs(addresses) do
-                if i > 1 then f:write(',') end
-                f:write(string.format('"0x%04X":%d', addr, emu:read8(addr)))
-            end
-            f:write('}}')
-            f:close()
-        end
-        emu:screenshot("screenshot.png")
-        -- Write DONE marker
-        local done = io.open("DONE", "w")
-        if done then done:write("OK"); done:close() end
-    end
-end)
-"""
-        return self._run_with_lua(rom_path, lua_script, savestate_path)
-
-    def read_memory_range(
-        self,
-        rom_path: str,
-        start_addr: int,
-        length: int,
-        savestate_path: Optional[str] = None,
-        frames_before_read: int = 60,
-    ) -> EmulatorResult:
-        """Read a range of memory addresses."""
-        lua_script = f"""
-local frame = 0
-
-callbacks:add("frame", function()
-    frame = frame + 1
-    if frame >= {frames_before_read} then
-        local f = io.open("output.json", "w")
-        if f then
-            f:write('{{"start": {start_addr}, "length": {length}, "data": [')
-            for i = 0, {length - 1} do
-                if i > 0 then f:write(',') end
-                f:write(tostring(emu:read8({start_addr} + i)))
-            end
-            f:write(']}}')
-            f:close()
-        end
-        emu:screenshot("screenshot.png")
-        -- Write DONE marker
-        local done = io.open("DONE", "w")
-        if done then done:write("OK"); done:close() end
-    end
-end)
-"""
-        return self._run_with_lua(rom_path, lua_script, savestate_path)
-
-    def dump_oam(
-        self,
-        rom_path: str,
-        savestate_path: Optional[str] = None,
-        frames_before_dump: int = 60,
-    ) -> EmulatorResult:
-        """Dump OAM (sprite) data."""
-        lua_script = f"""
-local frame = 0
-
-callbacks:add("frame", function()
-    frame = frame + 1
-    if frame >= {frames_before_dump} then
-        local f = io.open("output.json", "w")
-        if f then
-            f:write('{{"oam": [')
-            for slot = 0, 39 do
-                local addr = 0xFE00 + slot * 4
-                local y = emu:read8(addr)
-                local x = emu:read8(addr + 1)
-                local tile = emu:read8(addr + 2)
-                local flags = emu:read8(addr + 3)
-                if slot > 0 then f:write(',') end
-                f:write(string.format(
-                    '{{"slot":%d,"y":%d,"x":%d,"tile":%d,"flags":%d,"palette":%d,"visible":%s}}',
-                    slot, y, x, tile, flags, flags % 8,
-                    (y > 0 and y < 160) and "true" or "false"
-                ))
-            end
-            f:write(']}}')
-            f:close()
-        end
-        emu:screenshot("screenshot.png")
-        -- Write DONE marker
-        local done = io.open("DONE", "w")
-        if done then done:write("OK"); done:close() end
-    end
-end)
-"""
-        return self._run_with_lua(rom_path, lua_script, savestate_path)
-
-    def dump_entities(
-        self,
-        rom_path: str,
-        entity_base: int = 0xC200,
-        entity_size: int = 24,
-        entity_count: int = 10,
-        savestate_path: Optional[str] = None,
-        frames_before_dump: int = 60,
-    ) -> EmulatorResult:
-        """Dump entity data from WRAM."""
-        lua_script = f"""
-local frame = 0
-
-callbacks:add("frame", function()
-    frame = frame + 1
-    if frame >= {frames_before_dump} then
-        local f = io.open("output.json", "w")
-        if f then
-            f:write('{{"boss_flag":' .. emu:read8(0xFFBF) .. ',"entities":[')
-            for ent = 0, {entity_count - 1} do
-                local base = {entity_base} + ent * {entity_size}
-                if ent > 0 then f:write(',') end
-                f:write('{{"index":' .. ent .. ',"address":' .. base .. ',"bytes":[')
-                for i = 0, {entity_size - 1} do
-                    if i > 0 then f:write(',') end
-                    f:write(tostring(emu:read8(base + i)))
-                end
-                f:write(']}}')
-            end
-            f:write(']}}')
-            f:close()
-        end
-        emu:screenshot("screenshot.png")
-        -- Write DONE marker
-        local done = io.open("DONE", "w")
-        if done then done:write("OK"); done:close() end
-    end
-end)
-"""
-        return self._run_with_lua(rom_path, lua_script, savestate_path)
-
-    def run_lua_script(
-        self,
-        rom_path: str,
-        script: str,
-        savestate_path: Optional[str] = None,
-        timeout: int = 30,
-    ) -> EmulatorResult:
-        """Run a custom Lua script.
-
-        If the script doesn't include a DONE marker write, we wrap it to add one.
-        This ensures the watchdog pattern works for custom scripts too.
-        """
-        # Check if script already writes DONE marker
-        if 'io.open("DONE"' not in script and "io.open('DONE'" not in script:
-            # Wrap script to add DONE marker at the end
-            # We inject a done_marker function and modify the frame callback
-            script = f"""
--- Auto-injected DONE marker support
 local _mgba_mcp_done = false
 
-function mgba_mcp_finish()
-    if not _mgba_mcp_done then
-        _mgba_mcp_done = true
-        local f = io.open("DONE", "w")
-        if f then f:write("OK"); f:close() end
-    end
+function mgba_mcp_finish(msg)
+  if _mgba_mcp_done then return end
+  _mgba_mcp_done = true
+  local f = io.open("DONE", "w")
+  if f then
+    f:write(msg or "OK")
+    f:close()
+  end
 end
 
--- Original script below (call mgba_mcp_finish() when done, or it auto-triggers on frame callback completion)
-{script}
+local function write_output(tbl)
+  local f = io.open("output.json", "w")
+  if not f then return false end
+  local ok, enc = pcall(json.encode, tbl)
+  if not ok then
+    f:write('{"error": "json encode failed"}')
+  else
+    f:write(enc)
+  end
+  f:close()
+  return true
+end
+
+do
+  local f = io.open("SCRIPT_LOADED", "w")
+  if f then
+    f:write("1")
+    f:close()
+  end
+end
 """
-        return self._run_with_lua(rom_path, script, savestate_path, timeout)
 
-    def run_sequence(
-        self,
-        rom_path: str,
-        frames: int = 300,
-        capture_every: int = 30,
-        inputs: Optional[list[dict]] = None,
-        savestate_path: Optional[str] = None,
-        create_savestate_path: Optional[str] = None,
-        timeout: int = 60,
-    ) -> EmulatorResult:
-        """Run emulator for multiple frames with periodic screenshots and optional inputs.
 
-        Args:
-            rom_path: Path to ROM file
-            frames: Total frames to run
-            capture_every: Capture screenshot every N frames
-            inputs: List of input events: [{"frame": 30, "keys": ["START"]}, ...]
-                   Valid keys: UP, DOWN, LEFT, RIGHT, A, B, START, SELECT, L, R
-            savestate_path: Optional savestate to load at start
-            create_savestate_path: Optional path to save state at end (creates new savestate)
-            timeout: Timeout in seconds
+def _preamble(tool: str) -> str:
+    # sentinel substitution (NOT str.format): the preamble contains literal { } Lua strings
+    return _PREAMBLE.replace("__TOOL__", tool).replace("__TS__", _ts())
 
-        Returns:
-            EmulatorResult with data containing:
-            - screenshots: list of base64 encoded PNGs
-            - oam_snapshots: list of OAM states at each capture
-            - freeze_detected: bool (true if no sprite movement detected)
-            - frame_count: number of frames actually run
-            - savestate_created: bool (true if savestate was created)
-        """
-        inputs = inputs or []
 
-        # Key bitmask values for mGBA setKeys()
-        KEY_MASKS = {
-            "A": 0x01, "B": 0x02, "SELECT": 0x04, "START": 0x08,
-            "RIGHT": 0x10, "LEFT": 0x20, "UP": 0x40, "DOWN": 0x80,
-            "R": 0x100, "L": 0x200
-        }
+def _frame_head(target_frames_expr: str) -> str:
+    """Standard guarded frame-counter callback header."""
+    return (
+        "local frameNo = 0\n"
+        "callbacks:add(\"frame\", function()\n"
+        "  if _mgba_mcp_done then return end\n"
+        "  frameNo = frameNo + 1\n"
+        f"  if frameNo == {target_frames_expr} then\n"
+    )
 
-        # Generate Lua input events: [{frame, mask}, ...]
-        # Each input specifies a frame and keys to press (held for 5 frames)
-        input_events = []
-        for inp in inputs:
-            frame = inp.get("frame", 0)
-            keys = inp.get("keys", [])
-            mask = 0
-            for key in keys:
-                key_upper = key.upper()
-                if key_upper in KEY_MASKS:
-                    mask |= KEY_MASKS[key_upper]
-            if mask > 0:
-                input_events.append((frame, mask))
-                input_events.append((frame + 5, 0))  # Release after 5 frames
 
-        # Build input event table in Lua
-        input_table_entries = []
-        for frame, mask in input_events:
-            input_table_entries.append(f'{{frame={frame}, mask={mask}}}')
-        input_table = "{" + ", ".join(input_table_entries) + "}"
-
-        # Handle savestate creation path
-        create_ss_lua = "nil"
-        if create_savestate_path:
-            # Convert to absolute path for Lua
-            create_ss_abs = str(Path(create_savestate_path).resolve())
-            create_ss_lua = f'"{create_ss_abs}"'
-
-        lua_script = f"""
-local frame = 0
-local target_frames = {frames}
-local capture_every = {capture_every}
-local create_savestate_path = {create_ss_lua}
-local screenshots = {{}}
-local oam_snapshots = {{}}
-local last_oam_hash = ""
-local frames_without_change = 0
-local freeze_threshold = 60  -- 1 second without OAM change = freeze
-
--- Input events
-local input_events = {input_table}
-local input_index = 1
-
--- Helper: compute simple hash of visible sprites
-local function oam_hash()
-    local parts = {{}}
-    for slot = 0, 39 do
-        local addr = 0xFE00 + slot * 4
-        local y = emu:read8(addr)
-        if y > 0 and y < 160 then
-            local x = emu:read8(addr + 1)
-            local tile = emu:read8(addr + 2)
-            table.insert(parts, string.format("%d_%d_%d", y, x, tile))
-        end
-    end
-    return table.concat(parts, "|")
-end
-
--- Helper: capture OAM snapshot
-local function capture_oam()
-    local sprites = {{}}
-    for slot = 0, 39 do
-        local addr = 0xFE00 + slot * 4
-        local y = emu:read8(addr)
-        local x = emu:read8(addr + 1)
-        local tile = emu:read8(addr + 2)
-        local flags = emu:read8(addr + 3)
-        if y > 0 and y < 160 then
-            table.insert(sprites, string.format(
-                '{{"slot":%d,"y":%d,"x":%d,"tile":%d,"pal":%d}}',
-                slot, y, x, tile, flags % 8
-            ))
-        end
-    end
-    return "[" .. table.concat(sprites, ",") .. "]"
-end
-
-callbacks:add("frame", function()
-    frame = frame + 1
-
-    -- Process input events (using setKeys with bitmask)
-    while input_index <= #input_events and input_events[input_index].frame <= frame do
-        local evt = input_events[input_index]
-        emu:setKeys(evt.mask)
-        input_index = input_index + 1
-    end
-
-    -- Freeze detection
-    local current_hash = oam_hash()
-    if current_hash == last_oam_hash then
-        frames_without_change = frames_without_change + 1
-    else
-        frames_without_change = 0
-        last_oam_hash = current_hash
-    end
-
-    -- Periodic capture
-    if frame % capture_every == 0 then
-        local idx = math.floor(frame / capture_every)
-        emu:screenshot("screenshot_" .. idx .. ".png")
-        table.insert(screenshots, idx)
-        table.insert(oam_snapshots, capture_oam())
-    end
-
-    -- Done?
-    if frame >= target_frames then
-        -- Create savestate if requested
-        local savestate_created = false
-        if create_savestate_path then
-            -- Use emu:saveStateFile() to save to specific path
-            local ok, err = pcall(function()
-                emu:saveStateFile(create_savestate_path)
-            end)
-            if ok then
-                savestate_created = true
-            else
-                -- Try alternative: save to slot 9 then copy
-                -- (fallback if saveStateFile not available)
-                console:log("saveStateFile failed, trying slot method")
-            end
-        end
-
-        -- Write final output JSON
-        local f = io.open("output.json", "w")
-        if f then
-            f:write('{{')
-            f:write('"frame_count":' .. frame .. ',')
-            f:write('"freeze_detected":' .. (frames_without_change >= freeze_threshold and "true" or "false") .. ',')
-            f:write('"frames_without_change":' .. frames_without_change .. ',')
-            f:write('"savestate_created":' .. (savestate_created and "true" or "false") .. ',')
-            if create_savestate_path then
-                f:write('"savestate_path":"' .. create_savestate_path .. '",')
-            end
-            f:write('"screenshot_indices":[' .. table.concat(screenshots, ",") .. '],')
-            f:write('"oam_snapshots":[')
-            for i, oam in ipairs(oam_snapshots) do
-                if i > 1 then f:write(',') end
-                f:write(oam)
-            end
-            f:write(']')
-            f:write('}}')
-            f:close()
-        end
-
-        -- Final screenshot
-        emu:screenshot("screenshot.png")
-
-        -- DONE marker
-        local done = io.open("DONE", "w")
-        if done then done:write("OK"); done:close() end
-    end
+def build_run_frames_lua(frames: int, screenshot: bool) -> str:
+    shot = '    emu:screenshot("screenshot.png")\n' if screenshot else ''
+    return _preamble("run") + _frame_head(str(int(frames))) + f"""
+{shot}    mgba_mcp_finish()
+  end
 end)
 """
-        result = self._run_with_lua(rom_path, lua_script, savestate_path, timeout)
 
-        # Collect all screenshots
-        if result.success and result.data:
-            screenshots = []
-            for idx in result.data.get("screenshot_indices", []):
-                screenshot_path = self.temp_dir / f"screenshot_{idx}.png"
-                if screenshot_path.exists():
-                    screenshot_data = screenshot_path.read_bytes()
-                    normalized, _ = validate_and_normalize_png(screenshot_data)
+
+def build_read_memory_lua(addresses: list[int], frames: int) -> str:
+    # labels precomputed in Python (avoids Lua-version-sensitive positional format args)
+    entries = ", ".join(
+        f"{{a={_lua_hex(a)}, label=\"{a:08X}\"}}" for a in addresses)
+    return _preamble("read_memory") + _frame_head(str(int(frames))) + f"""
+    local addrs = {{{entries}}}
+    local result = {{}}
+    for i, e in ipairs(addrs) do
+      local ok, v = pcall(emu.read8, emu, e.a)
+      result[e.label] = (ok and v >= 0) and v or -1
+    end
+    write_output(result)
+    emu:screenshot("screenshot.png")
+    mgba_mcp_finish()
+  end
+end)
+"""
+
+
+def build_read_range_lua(start_addr: int, length: int, frames: int) -> str:
+    return _preamble("read_range") + _frame_head(str(int(frames))) + f"""
+    local raw = emu:readRange({_lua_hex(start_addr)}, {int(length)})
+    local data = {{}}
+    for i = 1, #raw do
+      data[i] = raw:byte(i)
+    end
+    write_output({{start = {_lua_hex(start_addr)}, length = {int(length)}, data = data}})
+    emu:screenshot("screenshot.png")
+    mgba_mcp_finish()
+  end
+end)
+"""
+
+
+def build_dump_ram_lua(start_addr: int, length: int, frames: int = 1,
+                       slot: Optional[int] = None) -> str:
+    """Bulk region dump (PLAN_A A1): read via emu:readRange in 64 KB chunks and write xxd-style
+    hex lines to dump.hex in the run scratch dir. Loads `slot` before dumping if given.
+    Chunk size is a multiple of 16 so every chunk aligns with a hex line."""
+    slot_block = ""
+    if slot is not None:
+        slot_block = f"""    local okslot, errslot = pcall(function()
+      out.slot_loaded = emu:loadStateSlot({int(slot)})
+    end)
+    if not okslot then
+      write_output({{error = "loadStateSlot({int(slot)}) failed: " .. tostring(errslot)}})
+      mgba_mcp_finish()
+      return
+    end
+"""
+    return _preamble("dump_ram") + _frame_head(str(int(frames))) + f"""
+{slot_block}    local out = {{}}
+    local start_addr = {_lua_hex(start_addr)}
+    local length = {int(length)}
+    local f = io.open("dump.hex", "w")
+    if not f then
+      write_output({{error = "cannot open dump file"}})
+      mgba_mcp_finish()
+      return
+    end
+    local total = 0
+    local offset = 0
+    local chunk = 0x10000
+    while offset < length do
+      local len = math.min(chunk, length - offset)
+      local raw = emu:readRange(start_addr + offset, len)
+      for row = 0, #raw - 1, 16 do
+        local prefix = string.format("%08X: ", start_addr + offset + row)
+        local hexpart = ""
+        local ascpart = ""
+        for i = 1, 16 do
+          local idx = row + i
+          if idx <= #raw then
+            local b = raw:byte(idx)
+            hexpart = hexpart .. string.format("%02X", b) .. " "
+            ascpart = ascpart .. (b >= 32 and b < 127 and string.char(b) or ".")
+          else
+            hexpart = hexpart .. "   "
+          end
+        end
+        f:write(prefix .. hexpart .. "  " .. ascpart .. "\\n")
+      end
+      total = total + #raw
+      offset = offset + len
+    end
+    f:close()
+    out.start = start_addr
+    out.length = length
+    out.bytes_written = total
+    write_output(out)
+    mgba_mcp_finish()
+  end
+end)
+"""
+
+
+def build_dump_oam_lua(frames: int, oam_base: int = 0x04001000) -> str:
+    """GBA OAM dump (D6 scope): 40 objects x 8 bytes; Y=byte0, X-char=byte1&0x3F, tile=byte2.
+    attr0 bit 0x40 = hidden."""
+    return _preamble("dump_oam") + _frame_head(str(int(frames))) + f"""
+    local raw = emu:readRange({_lua_hex(oam_base)}, 320)
+    local oam = {{}}
+    for slot = 0, 39 do
+      local y = raw:byte(slot * 8 + 1) or -1
+      local xc = (raw:byte(slot * 8 + 2) or 64) % 64
+      local tile = raw:byte(slot * 8 + 3) or -1
+      local attr0 = raw:byte(slot * 8 + 4) or 0
+      local hidden = math.floor(attr0 / 64) % 2 == 1
+      oam[slot + 1] = {{slot = slot, y = y, x = xc, tile = tile,
+        attr0 = string.format("0x%02X", attr0),
+        hidden = hidden,
+        visible = (not hidden) and (y >= 0) and (y < 160),
+      }}
+    end
+    write_output({{oam = oam}})
+    emu:screenshot("screenshot.png")
+    mgba_mcp_finish()
+  end
+end)
+"""
+
+
+def build_dump_entities_lua(frames: int, base: int, size: int, count: int,
+                            boss_flag_addr: Optional[int]) -> str:
+    """Dump entity/actor hints from WRAM. Params are GAME-SPECIFIC HINTS (§12.4): default base
+    is the RCR-EX-era guess mapped into GBA core space (0x0300C200). Boss flag optional, OFF by default."""
+    boss_block = ""
+    if boss_flag_addr is not None:
+        boss_block = f"""
+    local okb, bval = pcall(emu.read8, emu, {_lua_hex(boss_flag_addr)})
+    out["boss_flag"] = (okb and bval >= 0) and string.format("0x%02X", bval) or "ERR"
+"""
+    return _preamble("dump_entities") + _frame_head(str(int(frames))) + f"""
+    local out = {{}}
+{boss_block}    local entities = {{}}
+    for ent = 0, {int(count) - 1} do
+      local addr = {_lua_hex(base)} + ent * {int(size)}
+      local raw = emu:readRange(addr, {int(size)})
+      local bytes = {{}}
+      for i = 1, #raw do
+        bytes[i] = raw:byte(i)
+      end
+      entities[ent + 1] = {{index = ent, address = string.format("0x%08X", addr), bytes = bytes}}
+    end
+    out["entities"] = entities
+    write_output(out)
+    emu:screenshot("screenshot.png")
+    mgba_mcp_finish()
+  end
+end)
+"""
+
+
+def build_run_lua_wrap(user_script: str) -> str:
+    """Wrap a custom user script (mgba_run_lua).
+
+    The preamble exposes json, write_output(tbl), and mgba_mcp_finish(). The user script is
+    appended verbatim; it must call mgba_mcp_finish() when done (else timeout classification
+    applies via markers). User scripts share one Lua state with the preamble — no isolation.
+    """
+    return _preamble("run_lua") + "\n" + user_script
+
+
+def build_run_sequence_lua(frames: int, capture_every: int, max_shots: int) -> str:
+    """Capture run (§12.4 redesign): periodic screenshots (≤max_shots) + GBA-OAM freeze
+    detection. NO timed inputs (input methods dead in final build, V8/V18), NO file
+    savestates (V4/V9)."""
+    return _preamble("run_sequence") + f"""
+local target_frames = {int(frames)}
+local capture_every = math.max({int(capture_every)}, 5)
+local max_shots = {int(max_shots)}
+
+local function oam_visible_list()
+  local raw = emu:readRange(0x04001000, 320)
+  local parts = {{}}
+  for slot = 0, 39 do
+    local y = raw:byte(slot * 8 + 1) or -1
+    local xc = (raw:byte(slot * 8 + 2) or 64) % 64
+    local attr0 = raw:byte(slot * 8 + 4) or 0
+    if y >= 0 and y < 160 and math.floor(attr0 / 64) % 2 == 0 then
+      table.insert(parts, {{y = y, x = xc}})
+    end
+  end
+  return parts
+end
+
+local last_hash = nil
+local frames_without_change = 0
+local shots = {{}}
+local oam_snaps = {{}}
+local frameNo = 0
+
+callbacks:add("frame", function()
+  if _mgba_mcp_done then return end
+  frameNo = frameNo + 1
+
+  local vis = oam_visible_list()
+  local hash = table.concat((function()
+    local h = {{}}
+    for _, s in ipairs(vis) do
+      table.insert(h, string.format("%d_%d", s.y, s.x))
+    end
+    return h
+  end)(), "|")
+
+  if last_hash == nil or hash ~= last_hash then
+    frames_without_change = 0
+    last_hash = hash
+  else
+    frames_without_change = frames_without_change + 1
+  end
+
+  if (frameNo % capture_every) == 0 and #shots < max_shots then
+    local idx = #shots + 1
+    emu:screenshot("screenshot_" .. idx .. ".png")
+    shots[idx] = idx
+    oam_snaps[idx] = vis
+  end
+
+  if frameNo >= target_frames then
+    local shot_list = {{}}
+    for k, v in pairs(shots) do table.insert(shot_list, v) end
+    table.sort(shot_list)
+    write_output({{
+      frame_count = frameNo,
+      freeze_detected = frames_without_change >= 60,
+      frames_without_change = frames_without_change,
+      screenshot_indices = shot_list,
+      oam_snapshots = oam_snaps,
+    }})
+    emu:screenshot("screenshot.png")
+    mgba_mcp_finish()
+  end
+end)
+"""
+
+
+def build_state_slot_lua(slot: int, mode: str, frames_before: int,
+                         readback_addr: Optional[int] = None) -> str:
+    """Slot-based savestates (V18/V20: WORKING; file API dead V4/V9). mode: 'save'|'load'."""
+    call = "emu.saveStateSlot" if mode == "save" else "emu.loadStateSlot"
+    rb = ""
+    if mode == "load" and readback_addr is not None:
+        rb = f"""
+    local okv, v = pcall(emu.read8, emu, {_lua_hex(readback_addr)})
+    out["readback"] = {{address = string.format("0x%08X", {int(readback_addr)}), value = (okv and v >= 0) and v or -1}}
+"""
+    return _preamble(f"state_{mode}") + f"""
+local frameNo = 0
+callbacks:add("frame", function()
+  if _mgba_mcp_done then return end
+  frameNo = frameNo + 1
+  if frameNo == {int(frames_before)} then
+    local ok, err = pcall({call}, emu, {int(slot)})
+    local out = {{slot = {int(slot)}, {"saved" if mode == "save" else "loaded"} = ok}}
+{rb}    write_output(out)
+    emu:screenshot("screenshot.png")
+    mgba_mcp_finish()
+  end
+end)
+"""
+
+
+def _ts() -> str:
+    return time.strftime("%Y%m%d-%H%M%S")
+
+
+# ── The runner ───────────────────────────────────────────────────────────────
+
+class MGBAEmulator:
+    """Windows-first mGBA cold-boot runner (W1) with marker-based diagnostics (W2)."""
+
+    def __init__(self, mgba_path: Optional[str | Path] = None,
+                 bios: Optional[str | Path | str] = "auto"):
+        self.mgba_path = Path(mgba_path) if mgba_path else find_mgba()
+        if not self.mgba_path.exists():
+            raise FileNotFoundError(f"mGBA binary missing: {self.mgba_path}")
+        if bios is None or (isinstance(bios, str) and bios.lower() in ("off", "none")):
+            self.bios_path = None
+        elif isinstance(bios, str):
+            p = Path(bios)
+            self.bios_path = p if p.exists() else None
+        else:
+            self.bios_path = Path(bios)
+
+    # ── internals ────────────────────────────────────────────────────────────
+    def _make_scratch(self, tag: str) -> Path:
+        # NOTE: concurrent runs share one PID — include a random suffix so two cold boots
+        # started in the same second never collide on the run-directory name.
+        import secrets
+        SCRATCH_ROOT.mkdir(parents=True, exist_ok=True)
+        name = f"{tag}-{int(time.time())}-{'%04x' % (os.getpid() & 0xFFFF)}-{secrets.token_hex(2)}"
+        d = SCRATCH_ROOT / name
+        d.mkdir(exist_ok=False)
+        # vendored JSON codec next to the generated script (V18: require resolves from
+        # the script's directory; V19: a missing dep kills the whole script silently)
+        if JSON_CODEC.exists():
+            shutil.copyfile(JSON_CODEC, d / "json.lua")
+        else:
+            raise FileNotFoundError(f"JSON codec missing (required by templates): {JSON_CODEC}")
+        return d
+
+    @staticmethod
+    def _cleanup_old_scratch(keep_failures: int = 5, max_age_s: float = 3600.0,
+                             young_guard_s: float = 90.0) -> None:
+        """Remove old successful run dirs; keep the most recent N failures for diagnosis.
+
+        SAFETY: never touch directories modified within young_guard_s — a concurrent cold-boot
+        run is still writing its markers (concurrent MCP calls share this process).
+        BUGFIX history: an earlier version kept the OLDEST failures and deleted the newest,
+        which removed in-flight run dirs mid-execution under concurrency.
+        """
+        if not SCRATCH_ROOT.exists():
+            return
+        now = time.time()
+
+        def age(p: Path) -> float:
+            try:
+                return now - p.stat().st_mtime
+            except OSError:
+                return young_guard_s + 1.0  # unknown mtime → treat as protected
+
+        entries = [p for p in SCRATCH_ROOT.iterdir()
+                   if p.is_dir() and age(p) > young_guard_s]
+        failures = sorted((p for p in entries if not (p / "DONE").exists()), key=age)
+        # age ascending ⇒ newest first; keep the most recent N failures, delete older ones
+        for p in failures[keep_failures:]:
+            shutil.rmtree(p, ignore_errors=True)
+        for p in entries:
+            if (p / "DONE").exists() is False or age(p) <= max_age_s:
+                continue
+            shutil.rmtree(p, ignore_errors=True)
+
+    @staticmethod
+    def _kill_tree(proc: subprocess.Popen) -> None:
+        try:
+            if IS_WINDOWS:
+                # verified V2: taskkill /F /T kills the Qt process tree reliably
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                               capture_output=True, timeout=15)
+            else:  # POSIX portability branch (not exercised on this machine)
+                import signal as _sig
+                try:
+                    os.killpg(os.getpgid(proc.pid), _sig.SIGTERM)
+                except (ProcessLookupError, PermissionError):
+                    pass
+                time.sleep(0.2)
+                try:
+                    os.killpg(os.getpgid(proc.pid), _sig.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
+        except Exception as e:  # noqa: BLE001 — diagnostics over exceptions
+            print(f"warning: tree kill hiccup: {e}", file=sys.stderr)
+        try:
+            proc.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+                proc.wait(timeout=5)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+
+    def _run_with_lua(self, tag: str, lua_script: str, rom_path: Optional[str],
+                      timeout: float = DEFAULT_TIMEOUT_S) -> EmulatorResult:
+        """Cold-boot one mGBA run with the given Lua script; classify via markers (W2)."""
+        t_start = time.time()
+
+        # ROM pre-flight: distinct fast error for a missing/empty ROM (no launch at all)
+        if rom_path:
+            rp = Path(rom_path).resolve()
+            if not (rp.exists() and rp.stat().st_size > 0):
+                return EmulatorResult(success=False, error_class="rom-missing",
+                                      error=f"ROM file missing or empty: {rom_path}",
+                                      output=f"pre-flight: ROM check failed for {rom_path}")
+            rom_arg = str(rp)
+        else:
+            default_rom = PROJECT_ROOT / "rom" / "River City Ransom EX (USA).gba"
+            if not default_rom.exists():
+                return EmulatorResult(success=False, error_class="rom-missing",
+                                      error=f"no ROM given and no default ROM at {default_rom}")
+            rom_arg = str(default_rom)
+
+        scratch = self._make_scratch(tag)
+        lua_file = scratch / "script.lua"
+        lua_file.write_text(lua_script, encoding="utf-8")
+
+        cmd = [str(self.mgba_path), rom_arg]
+        if self.bios_path and self.bios_path.exists():
+            cmd += ["-b", str(self.bios_path.resolve())]
+        cmd += ["--script", str(lua_file.resolve()), "-l", "0"]  # D4: always -l 0
+
+        env = dict(os.environ)
+        env["SDL_AUDIODRIVER"] = "dummy"  # no audio in headless runs
+
+        done_file = scratch / "DONE"
+        loaded_file = scratch / "SCRIPT_LOADED"
+        timeout_cap = max(float(timeout), SCRIPT_LOADED_DEADLINE_S + 2.0)
+
+        proc: Optional[subprocess.Popen] = None
+        stdout_b, stderr_b = b"", b""
+        try:
+            if IS_WINDOWS:
+                # B1 fix: no start_new_session on Windows; no xvfb; window flash accepted (D7)
+                proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                        cwd=str(scratch), env=env)
+            else:
+                proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                        cwd=str(scratch), env=env, start_new_session=True)
+
+            t_loaded: Optional[float] = None
+            exit_early_code: Optional[int] = None
+            while True:
+                now = time.time()
+                if done_file.exists():
+                    break
+                if t_loaded is None and loaded_file.exists():
+                    t_loaded = now
+                r = proc.poll()
+                if r is not None:
+                    exit_early_code = r
+                    break  # process died on its own — classify with its code below
+                if t_loaded is None and (now - t_start) > SCRIPT_LOADED_DEADLINE_S:
+                    break  # script never reported loaded → silent load failure class
+                if (now - t_start) > timeout_cap:
+                    break  # overall budget exceeded
+                time.sleep(0.1)
+
+            success = done_file.exists() and exit_early_code is None
+            loop_end = time.time()
+
+            self._kill_tree(proc)
+            try:
+                stdout_b, stderr_b = proc.communicate(timeout=5)
+            except (subprocess.TimeoutExpired, OSError):
+                pass
+            exit_code = proc.returncode if proc.returncode is not None else exit_early_code
+
+        except FileNotFoundError as e:
+            return EmulatorResult(success=False, error_class="spawn-failed",
+                                  error=f"could not spawn mGBA ({self.mgba_path}): {e}",
+                                  output=" ".join(cmd), duration_s=time.time() - t_start)
+        except Exception as e:  # noqa: BLE001
+            if proc is not None:
+                self._kill_tree(proc)
+            return EmulatorResult(success=False, error_class="spawn-failed",
+                                  error=f"run failed unexpectedly: {e}", output=" ".join(cmd),
+                                  duration_s=time.time() - t_start)
+
+        markers = {
+            "SCRIPT_LOADED": loaded_file.exists(),
+            "DONE": done_file.exists(),
+            "t_loaded_s": round(t_loaded - t_start, 2) if t_loaded is not None else None,
+            "duration_s": round(loop_end - t_start, 2),
+            "exit_code": exit_code,
+        }
+
+        # ── classification (W2) ───────────────────────────────────────────────
+        result = EmulatorResult(success=False, duration_s=time.time() - t_start, exit_code=exit_code)
+
+        if success:
+            error_class: Optional[str] = None
+            error: Optional[str] = None
+        elif exit_early_code is not None:
+            # mGBA died before any marker (or right after) — surface whatever it said
+            error_class = "process-exited-early"
+            error = (f"mGBA exited early with code {exit_early_code} before DONE appeared. "
+                     f"stdout={stdout_b[:400]!r} stderr={stderr_b[:400]!r}")
+        elif not loaded_file.exists():
+            error_class = "script-failed-silent"
+            error = (f"script did not report SCRIPT_LOADED within {SCRIPT_LOADED_DEADLINE_S:.0f}s — "
+                     f"mGBA kept running without executing the Lua (silent script-load failure, "
+                     f"V12/V19; e.g. a Lua syntax error or failed require). Generated script: {lua_file}")
+        else:
+            # NOTE (W2 honesty): mGBA exposes NO Lua error channel (V19 silence), so a
+            # top-level runtime failure of the script AFTER SCRIPT_LOADED is written — e.g.
+            # a failed require or bad call in user code appended by mgba_run_lua — looks
+            # exactly like an idle core. Both are reported here; inspect scratch/script.lua.
+            error_class = "core-idle-or-timeout"
+            error = (f"script loaded but no DONE marker by {loop_end - t_start:.1f}s — either the core is "
+                     f"idle (a bad/corrupt ROM leaves frames unadvanced, V11), the run exceeded its budget, "
+                     f"or the script hit a top-level runtime error after SCRIPT_LOADED (Lua errors are "
+                     f"invisible to us here, V19). Generated script: {lua_file}. Markers: {markers}")
+
+        result.error_class = error_class
+        result.error = error
+        result.scratch_dir = str(scratch)
+
+        # ── collect outputs (best-effort; meaningful on success) ───────────────
+        shot_path = scratch / "screenshot.png"
+        if shot_path.exists():
+            raw_png = shot_path.read_bytes()
+            normalized, png_err = validate_and_normalize_png(raw_png)
+            if normalized:
+                result.screenshot = normalized
+            else:
+                if success:
+                    result.success = False
+                    result.error_class = "png-invalid"
+                    result.error = f"screenshot present but invalid PNG ({len(raw_png)} B): {png_err}"
+
+        out_path = scratch / "output.json"
+        if out_path.exists():
+            try:
+                result.data = json.loads(out_path.read_text(encoding="utf-8"))
+            except (json.JSONDecodeError, OSError) as e:
+                result.data = None
+                if success:
+                    result.output += f"\n[output.json unparseable: {e}]"
+
+        diag_lines = [f"run tag={tag}", f"cmd={' '.join(cmd)}", f"markers={markers}", f"scratch={scratch}"]
+        if stderr_b:
+            diag_lines.append(f"stderr={stderr_b[:800]!r}")
+        result.output = "\n".join(diag_lines)
+
+        # D3 watchdog tail: after DONE the files should be settled; verify stability once.
+        if success and shot_path.exists():
+            time.sleep(0.3)
+            s1 = shot_path.stat().st_size
+            time.sleep(0.15)
+            try:
+                s2 = shot_path.stat().st_size
+            except OSError:
+                s2 = s1
+            if s1 != s2 and s2 > 0:
+                try:
+                    normalized, _ = validate_and_normalize_png(shot_path.read_bytes())
                     if normalized:
-                        import base64
-                        screenshots.append(base64.b64encode(normalized).decode())
-            result.data["screenshots"] = screenshots
+                        result.screenshot = normalized
+                except OSError:
+                    pass
 
+        result.success = success
+        self._cleanup_old_scratch()
         return result
 
-    def cleanup(self):
-        """Clean up temporary files."""
-        import shutil
-        if self.temp_dir.exists():
-            shutil.rmtree(self.temp_dir)
+    # ── public tool-level API (used by server.py) ────────────────────────────
+
+    def run_frames(self, rom_path: Optional[str], frames: int = 60, screenshot: bool = True,
+                   timeout: float = DEFAULT_TIMEOUT_S) -> EmulatorResult:
+        return self._run_with_lua("run", build_run_frames_lua(frames, screenshot), rom_path, timeout)
+
+    def read_memory(self, rom_path: Optional[str], addresses: list[int], frames: int = 60,
+                    timeout: float = DEFAULT_TIMEOUT_S) -> EmulatorResult:
+        return self._run_with_lua("readmem", build_read_memory_lua(addresses, frames), rom_path, timeout)
+
+    def read_range(self, rom_path: Optional[str], start_addr: int, length: int, frames: int = 60,
+                   timeout: float = DEFAULT_TIMEOUT_S) -> EmulatorResult:
+        if not (1 <= length <= READ_RANGE_MAX):
+            return EmulatorResult(success=False, error_class="bad-args",
+                                  error=f"length must be in [1, {READ_RANGE_MAX}]")
+        to = max(timeout, 12.0 + frames / 60.0 * 1.3)
+        return self._run_with_lua("readrange", build_read_range_lua(start_addr, length, frames),
+                                  rom_path, to)
+
+    def dump_ram(self, rom_path: Optional[str], start_addr: int, length: int, frames: int = 60,
+                 slot: Optional[int] = None, timeout: float = DEFAULT_TIMEOUT_S) -> EmulatorResult:
+        """Bulk region dump (PLAN_A A1): Lua reads via readRange in chunks and writes an
+        xxd-style hex file (dump.hex) to scratch. Loads `slot` before dumping if given."""
+        if not (1 <= length <= DUMP_RAM_MAX):
+            return EmulatorResult(success=False, error_class="bad-args",
+                                  error=f"length must be in [1, {DUMP_RAM_MAX}]")
+        to = max(timeout, 12.0 + frames / 60.0 * 1.3)
+        return self._run_with_lua("dumpram", build_dump_ram_lua(start_addr, length, frames, slot),
+                                  rom_path, to)
+
+    def dump_oam(self, rom_path: Optional[str], frames: int = 60, oam_base: int = 0x04001000,
+                 timeout: float = DEFAULT_TIMEOUT_S) -> EmulatorResult:
+        return self._run_with_lua("oam", build_dump_oam_lua(frames, oam_base), rom_path, timeout)
+
+    def dump_entities(self, rom_path: Optional[str], entity_base: int = 0x0300C200,
+                      entity_size: int = 24, entity_count: int = 10,
+                      boss_flag_address: Optional[int] = None, frames: int = 60,
+                      timeout: float = DEFAULT_TIMEOUT_S) -> EmulatorResult:
+        return self._run_with_lua("entities",
+                                  build_dump_entities_lua(frames, entity_base, entity_size,
+                                                          entity_count, boss_flag_address),
+                                  rom_path, timeout)
+
+    def run_lua_script(self, rom_path: Optional[str], script: str,
+                       timeout: float = DEFAULT_TIMEOUT_S) -> EmulatorResult:
+        return self._run_with_lua("runlua", build_run_lua_wrap(script), rom_path, timeout)
+
+    def run_sequence(self, rom_path: Optional[str], frames: int = 300, capture_every: int = 30,
+                     max_screenshots: int = 5, timeout: Optional[float] = None) -> EmulatorResult:
+        to = timeout or max(DEFAULT_TIMEOUT_S, 12.0 + frames / 60.0 * 1.3)
+        return self._run_with_lua("seq",
+                                  build_run_sequence_lua(frames, capture_every, max_screenshots),
+                                  rom_path, to)
+
+    def state_slot_save(self, rom_path: Optional[str], slot: int, frames_before: int = 60,
+                        timeout: float = DEFAULT_TIMEOUT_S) -> EmulatorResult:
+        """Save core state to mGBA slot n (V18/V20: slots WORK; file API dead V4/V9)."""
+        if not (0 <= int(slot) <= 9):
+            return EmulatorResult(success=False, error_class="bad-args", error="slot must be 0..9")
+        return self._run_with_lua(f"ss{int(slot)}",
+                                  build_state_slot_lua(int(slot), "save", frames_before),
+                                  rom_path, timeout)
+
+    def state_slot_load(self, rom_path: Optional[str], slot: int, frames_before: int = 30,
+                        readback_addr: Optional[int] = None,
+                        timeout: float = DEFAULT_TIMEOUT_S) -> EmulatorResult:
+        """Load core state from mGBA slot n (cross-process persistence proven by p5)."""
+        if not (0 <= int(slot) <= 9):
+            return EmulatorResult(success=False, error_class="bad-args", error="slot must be 0..9")
+        return self._run_with_lua(f"sl{int(slot)}",
+                                  build_state_slot_lua(int(slot), "load", frames_before, readback_addr),
+                                  rom_path, timeout)

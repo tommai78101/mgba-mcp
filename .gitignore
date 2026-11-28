@@ -14,6 +14,7 @@ build-win64/
 rom/
 lua/
 bios/
+drivers/
 
 # Private files
 mGBA.exe
