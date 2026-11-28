@@ -21,7 +21,8 @@ import json
 import sys
 from pathlib import Path
 
-from mgba_mcp.bridge_client import BridgeClient, _parse_int
+from mgba_mcp.bridge_client import BridgeClient
+from mgba_mcp.utils import parse_int
 
 
 def main(argv: list[str]) -> int:
@@ -39,16 +40,16 @@ def main(argv: list[str]) -> int:
         elif cmd == "get_info":
             print(json.dumps(client.get_info(), indent=2))
         elif cmd in ("read8", "read16", "read32"):
-            addr = _parse_int(args[0])
+            addr = parse_int(args[0], "addr")
             fn = getattr(client, cmd)
             v = fn(addr)
             print(f"0x{addr:X} = {v} (0x{v:02X})")
         elif cmd in ("write8", "write16", "write32"):
-            addr, val = _parse_int(args[0]), _parse_int(args[1])
+            addr, val = parse_int(args[0], "addr"), parse_int(args[1], "value")
             getattr(client, cmd)(addr, val)
             print("ok")
         elif cmd == "read_range":
-            addr, n = _parse_int(args[0]), int(args[1])
+            addr, n = parse_int(args[0], "addr"), int(args[1])
             data = client.read_range(addr, n)
             print(f"{len(data)} bytes from 0x{addr:X}: " +
                   " ".join(f"{b:02X}" for b in data[:64]) + (" ..." if len(data) > 64 else ""))

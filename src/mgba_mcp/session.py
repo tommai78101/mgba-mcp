@@ -1,13 +1,13 @@
-"""Persistent mGBA session (Path B) for PLAN_A work — see PLAN_A §6.2, C1–C5.
+"""Persistent mGBA session.
 
 Launches a single mGBA instance with lua/bridge_ext.lua (fork of the user's
 bridge.lua: pcall-guarded get_info, defanged press_buttons, new dump_range
-command, full API coverage per TOOL.md §3.5 — one bridge command per documented
+command, full API coverage — one bridge command per documented
 Core/CoreAdapter method, domain-relative memory access, callbacks), keeps it
 alive across MCP tool calls, and talks to its NDJSON-RPC endpoint on
 127.0.0.1:8765.
 
-Rules (PLAN_A §3):
+Rules:
   * At most one active session per server process (enforced in server.py).
   * Port pre-flight + targeted kill of ONLY our mGBA build (C3, V20: a stale
     second instance double-binds silently and becomes an invisible ghost).
@@ -36,6 +36,7 @@ from typing import Optional
 
 from .emulator import MGBAEmulator, PROJECT_ROOT, DEFAULT_MGBA_PATH
 from .bridge_client import BridgeClient, BridgeError
+from .games import resolve_rom
 
 BRIDGE_PORT = 8765
 BRIDGE_EXT_LUA = PROJECT_ROOT / "lua" / "bridge_ext.lua"
@@ -101,6 +102,7 @@ class BridgeSession:
         self.proc: Optional[subprocess.Popen] = None
         self.scratch_dir: Optional[Path] = None
         self.client: Optional[BridgeClient] = None
+        self.loaded_rom: Optional[str] = None  # resolved ROM path of the active session (§4.4 rule 3)
         self._lock = threading.Lock()  # serialize RPCs on the shared socket
 
     @property
@@ -133,10 +135,15 @@ class BridgeSession:
                 raise RuntimeError(f"ROM file missing or empty: {rom_path}")
             rom_arg = str(rp)
         else:
-            default_rom = PROJECT_ROOT / "rom" / "River City Ransom EX (USA).gba"
-            if not default_rom.exists():
-                raise RuntimeError(f"no ROM given and no default ROM at {default_rom}")
-            rom_arg = str(default_rom)
+            # §4.4: env var → single registered profile's default (session starts have no
+            # active session yet, so the loaded-ROM rule does not apply here).
+            resolved_rom = resolve_rom(None)
+            if resolved_rom is None or not resolved_rom.exists():
+                raise RuntimeError("no ROM given and no default configured; "
+                                   "pass rom_path or register a game profile with a default")
+            rom_arg = str(resolved_rom)
+
+        self.loaded_rom = rom_arg  # for §4.4 rule 3 (loaded-ROM source of truth)
 
         cmd = [str(emulator.mgba_path), rom_arg]
         if emulator.bios_path and emulator.bios_path.exists():
@@ -249,7 +256,7 @@ class BridgeSession:
         """path must be absolute under an R1-allowed dir (enforced by the client)."""
         return self._rpc(lambda: self.client.screenshot(path))
 
-    # ── full API coverage wrappers (TOOL.md §3.5) ────────────────────────────
+    # ── full API coverage wrappers ────────────────────────────
     def set_keys(self, keys: int):
         return self._rpc(lambda: self.client.set_keys(keys))
 

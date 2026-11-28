@@ -117,7 +117,7 @@ class BridgeClient:
         return self.rpc("get_info") or {}
 
     # Memory access accepts either an absolute `address` or a memory domain
-    # (`domain` + offset; the bridge resolves base+offset, see TOOL.md §3.5).
+    # (`domain` + offset; the bridge resolves base+offset).
     def _mem_params(self, address: int | None, domain: str | None, offset: int = 0) -> dict:
         if domain is not None:
             assert address is None, "provide exactly one of address or domain"
@@ -202,7 +202,7 @@ class BridgeClient:
     def reset(self):
         return self.rpc("reset")
 
-    # ── Full API coverage (TOOL.md §3.5): one wrapper per documented Core method ───
+    # ── Full API coverage: one wrapper per documented Core method ───
     # All of these are pcall-guarded on the bridge: methods dead in this build raise
     # BridgeError with a "capability_unavailable:" message (structured capability error).
 
@@ -309,7 +309,3 @@ class BridgeClient:
 
     def list_domains(self) -> list[dict]:
         return self.rpc("list_domains") or []
-
-
-def _parse_int(s: str) -> int:
-    return int(s, 0)

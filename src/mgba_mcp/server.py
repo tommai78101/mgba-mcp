@@ -31,9 +31,10 @@ from mcp.types import Tool, TextContent, ImageContent, CallToolResult
 
 from .emulator import MGBAEmulator, validate_and_normalize_png, PROJECT_ROOT
 from .bridge_client import BridgeError
+from .games import (ProfileStartupError, all_profile_tools, get_profiles,
+                    invoke_profile_tool, profile_dispatch_table, resolve_rom)
 from .session import BridgeSession, SessionLostError
-
-DEFAULT_ROM = PROJECT_ROOT / "rom" / "River City Ransom EX (USA).gba"
+from .utils import parse_int
 
 server = Server("mgba-mcp")
 
@@ -46,12 +47,12 @@ def get_emulator() -> MGBAEmulator:
         _emulator = MGBAEmulator()
     return _emulator
 
-# ── persistent session (PLAN_A A2) — single instance per server process ─────
+# ── persistent session — single instance per server process ─────
 _session: BridgeSession | None = None
 _session_lock = asyncio.Lock()   # serialize all session RPCs
 PLAN_A_DUMP_DIR = PROJECT_ROOT / "tmp" / "planA" / "dumps"
 
-# Named dump regions for mgba_dump_ram / mgba_session_dump_ram (PLAN_A A2).
+# Named dump regions for mgba_dump_ram / mgba_session_dump_ram.
 _REGION_TABLE = {
     "wram_full": (0x02000000, 524288),
     "iram_full": (0x03000000, 524288),
@@ -63,7 +64,7 @@ _DOMAIN_BASES = {"bios": 0x00000000, "wram": 0x02000000, "iwram": 0x03000000, "i
                  "palette": 0x05000000, "vram": 0x06000000, "oam": 0x07000000,
                  "cart0": 0x08000000, "cart1": 0x0a000000, "cart2": 0x0c000000}
 
-# GBA memory domains (TOOL.md Appendix A; §3.5). The bridge resolves domain+offset;
+# GBA memory domains. The bridge resolves domain+offset;
 # these names are what clients may pass.
 DOMAINS = ["bios", "wram", "iwram", "io", "palette", "vram", "oam", "cart0", "cart1", "cart2"]
 _DOMAIN_PROP = {
@@ -78,7 +79,7 @@ PLAN_A_STATE_DIR = PROJECT_ROOT / "tmp" / "planA" / "state_buffers"
 
 
 def _bridge_error_result(e: BridgeError) -> CallToolResult:
-    """Map a bridge error to a tool result; capability failures get structured output (TOOL.md §3.5)."""
+    """Map a bridge error to a tool result; capability failures get structured output."""
     msg = str(e)
     if "capability_unavailable:" in msg:
         reason = msg.split("capability_unavailable:", 1)[1].strip()
@@ -133,13 +134,15 @@ def _assert_scratch_path(p: str) -> Path:
 
 _ROM_PROP = {
     "type": ["string", "null"],
-    "description": ("Path to a ROM file. Defaults to the in-repo RCR EX copy at "
-                    "<root>/rom/River City Ransom EX (USA).gba when omitted/null."),
+    "description": ("Path to a ROM file. When omitted/null, resolved by the default-ROM rule: "
+                    "active session's loaded ROM (if it matches a registered game profile) → "
+                    "single registered profile's default. Pass an explicit rom_path to be "
+                    "unambiguous."),
 }
 
 
 def _list_tools() -> list[Tool]:
-    return [
+    tools = [
         Tool(
             name="mgba_run",
             description=("Run a ROM for N frames and capture one screenshot (cold boot per call; "
@@ -148,7 +151,7 @@ def _list_tools() -> list[Tool]:
                 "type": "object",
                 "properties": {
                     "rom_path": _ROM_PROP,
-                    "frames": {"type": "integer", "minimum": 1, "description": "Frames to run (default 60 â‰ˆ 1 s).", "default": 60},
+                    "frames": {"type": ["integer", "string"], "minimum": 1, "description": "Frames to run (default 60 â‰ˆ 1 s).", "default": 60},
                     "screenshot": {"type": "boolean", "description": "Capture the final screen (default true).", "default": True},
                 },
             },
@@ -167,10 +170,10 @@ def _list_tools() -> list[Tool]:
                 "type": "object",
                 "properties": {
                     "rom_path": _ROM_PROP,
-                    "addresses": {"type": "array", "items": {"type": "integer"},
-                                  "description": "GBA core addresses as ints (e.g. [4294967296] = 0x10000000).",
+                    "addresses": {"type": "array", "items": {"type": ["integer", "string"]},
+                                  "description": "GBA core addresses as ints or '0x'-prefixed hex strings (e.g. [4294967296] or [\"0x10000000\"]).",
                                   "minItems": 1, "maxItems": 64},
-                    "frames": {"type": "integer", "minimum": 0, "default": 60,
+                    "frames": {"type": ["integer", "string"], "minimum": 0, "default": 60,
                                "description": "Frames to run before reading (N/60 s real time)."},
                 },
                 "required": ["addresses"],
@@ -184,10 +187,10 @@ def _list_tools() -> list[Tool]:
                 "type": "object",
                 "properties": {
                     "rom_path": _ROM_PROP,
-                    "start_address": {"type": "integer", "description": "Starting GBA core address (int)."},
-                    "length": {"type": "integer", "minimum": 1, "maximum": 8192,
+                    "start_address": {"type": ["integer", "string"], "description": "Starting GBA core address (int or '0x'-prefixed hex string)."},
+                    "length": {"type": ["integer", "string"], "minimum": 1, "maximum": 8192,
                                "default": 256, "description": "Bytes to read (max 8192)."},
-                    "frames": {"type": "integer", "minimum": 0, "default": 30,
+                    "frames": {"type": ["integer", "string"], "minimum": 0, "default": 30,
                                "description": "Frames to run before reading."},
                 },
                 "required": ["start_address"],
@@ -201,26 +204,8 @@ def _list_tools() -> list[Tool]:
                 "type": "object",
                 "properties": {
                     "rom_path": _ROM_PROP,
-                    "frames": {"type": "integer", "minimum": 0, "default": 60},
-                    "oam_base": {"type": "integer", "description": "OAM core address (GBA default 0x4001000 = 67108864)."},
-                },
-            },
-        ),
-        Tool(
-            name="mgba_dump_entities",
-            description=("Dump entity/actor hints from WRAM at a caller-supplied base. Addresses are "
-                         "GAME-SPECIFIC HINTS, not verified layout â€” cross-check with mgba_read_range."),
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "rom_path": _ROM_PROP,
-                    "entity_base": {"type": "integer", "default": 50336128,
-                                    "description": "Base address (GBA core; default 0x0300C200 â€” unverified RCR-EX-era hint)."},
-                    "entity_size": {"type": "integer", "default": 24},
-                    "entity_count": {"type": "integer", "default": 10, "maximum": 64},
-                    "boss_flag_address": {"type": ["integer", "null"],
-                                          "description": "Optional byte holding a boss-active flag; dumped when set. Default: off."},
-                    "frames": {"type": "integer", "minimum": 0, "default": 60},
+                    "frames": {"type": ["integer", "string"], "minimum": 0, "default": 60},
+                    "oam_base": {"type": ["integer", "string"], "description": "OAM core address (GBA default 0x04001000, int or '0x'-prefixed hex string)."},
                 },
             },
         ),
@@ -236,7 +221,7 @@ def _list_tools() -> list[Tool]:
                 "properties": {
                     "rom_path": _ROM_PROP,
                     "script": {"type": "string", "description": "Lua code appended after the mgba-mcp preamble."},
-                    "timeout": {"type": "integer", "default": 30, "minimum": 10,
+                    "timeout": {"type": ["integer", "string"], "default": 30, "minimum": 10,
                                 "description": "Max wall seconds for this cold-boot run."},
                 },
                 "required": ["script"],
@@ -250,8 +235,8 @@ def _list_tools() -> list[Tool]:
                 "type": "object",
                 "properties": {
                     "rom_path": _ROM_PROP,
-                    "offset": {"type": "integer", "default": 0},
-                    "length": {"type": "integer", "default": 256, "maximum": 4096},
+                    "offset": {"type": ["integer", "string"], "default": 0},
+                    "length": {"type": ["integer", "string"], "default": 256, "maximum": 4096},
                     "disassemble": {"type": "boolean", "default": False,
                                     "description": "LR35902 (Game Boy only) disassembly."},
                 },
@@ -265,8 +250,8 @@ def _list_tools() -> list[Tool]:
                 "properties": {
                     "rom_path": _ROM_PROP,
                     "pattern": {"type": "string", "description": "Hex string ('CD 96 42' or 'CD9642')."},
-                    "start_offset": {"type": "integer", "default": 0},
-                    "max_results": {"type": "integer", "default": 50, "maximum": 1000},
+                    "start_offset": {"type": ["integer", "string"], "default": 0},
+                    "max_results": {"type": ["integer", "string"], "default": 50, "maximum": 1000},
                 },
                 "required": ["pattern"],
             },
@@ -279,10 +264,10 @@ def _list_tools() -> list[Tool]:
                 "type": "object",
                 "properties": {
                     "rom_path": _ROM_PROP,
-                    "frames": {"type": "integer", "default": 300, "description": "Total frames (N/60 s real time)."},
-                    "capture_every": {"type": "integer", "default": 30},
-                    "max_screenshots": {"type": "integer", "default": 5, "maximum": 8},
-                    "timeout": {"type": "integer", "description": "Wall seconds; default derived from frames."},
+                    "frames": {"type": ["integer", "string"], "default": 300, "description": "Total frames (N/60 s real time)."},
+                    "capture_every": {"type": ["integer", "string"], "default": 30},
+                    "max_screenshots": {"type": ["integer", "string"], "default": 5, "maximum": 8},
+                    "timeout": {"type": ["integer", "string"], "description": "Wall seconds; default derived from frames."},
                 },
             },
         ),
@@ -294,8 +279,8 @@ def _list_tools() -> list[Tool]:
                 "type": "object",
                 "properties": {
                     "rom_path": _ROM_PROP,
-                    "slot": {"type": "integer", "minimum": 0, "maximum": 9},
-                    "frames_before": {"type": "integer", "default": 60,
+                    "slot": {"type": ["integer", "string"], "minimum": 0, "maximum": 9},
+                    "frames_before": {"type": ["integer", "string"], "default": 60,
                                       "description": "Frames to run before saving."},
                 },
                 "required": ["slot"],
@@ -309,8 +294,8 @@ def _list_tools() -> list[Tool]:
                 "type": "object",
                 "properties": {
                     "rom_path": _ROM_PROP,
-                    "slot": {"type": "integer", "minimum": 0, "maximum": 9},
-                    "frames_before": {"type": "integer", "default": 30},
+                    "slot": {"type": ["integer", "string"], "minimum": 0, "maximum": 9},
+                    "frames_before": {"type": ["integer", "string"], "default": 30},
                     "readback_address": {"type": ["integer", "null"],
                                          "description": "Optional GBA core address to read one byte after loading."},
                 },
@@ -324,11 +309,11 @@ def _list_tools() -> list[Tool]:
                 "type": "object",
                 "properties": {
                     "rom_path": _ROM_PROP,
-                    "start_address": {"type": "integer", "description": "Region start (GBA core address)."},
-                    "length": {"type": "integer", "default": 256, "maximum": 1048576},
+                    "start_address": {"type": ["integer", "string"], "description": "Region start (GBA core address, int or '0x'-prefixed hex string)."},
+                    "length": {"type": ["integer", "string"], "default": 256, "maximum": 1048576},
                     "region": {"type": "string", "enum": ["wram_full", "iram_full"],
                                "description": "Named region (overrides start_address+length)."},
-                    "frames": {"type": "integer", "default": 60, "description": "Frames to run before dumping."},
+                    "frames": {"type": ["integer", "string"], "default": 60, "description": "Frames to run before dumping."},
                     "slot": {"type": ["integer", "null"], "minimum": 0, "maximum": 9,
                              "description": "Load this slot's state before dumping (slot-anchored dump)."},
                 },
@@ -357,9 +342,9 @@ def _list_tools() -> list[Tool]:
             inputSchema={
                 "type": "object",
                 "properties": {
-                    "address": {"type": "integer", "minimum": 0, "description": "Absolute GBA core address."},
+                    "address": {"type": ["integer", "string"], "minimum": 0, "description": "Absolute GBA core address (int or '0x'-prefixed hex string)."},
                     "domain": _DOMAIN_PROP,
-                    "offset": {"type": "integer", "minimum": 0, "description": "Offset within domain (required with `domain`)."},
+                    "offset": {"type": ["integer", "string"], "minimum": 0, "description": "Offset within domain (int or '0x'-prefixed hex string; required with `domain`)"},
                 },
             },
         ),
@@ -370,9 +355,9 @@ def _list_tools() -> list[Tool]:
             inputSchema={
                 "type": "object",
                 "properties": {
-                    "address": {"type": "integer", "minimum": 0, "description": "Absolute GBA core address."},
+                    "address": {"type": ["integer", "string"], "minimum": 0, "description": "Absolute GBA core address (int or '0x'-prefixed hex string)."},
                     "domain": _DOMAIN_PROP,
-                    "offset": {"type": "integer", "minimum": 0, "description": "Offset within domain (required with `domain`)."},
+                    "offset": {"type": ["integer", "string"], "minimum": 0, "description": "Offset within domain (int or '0x'-prefixed hex string; required with `domain`)"},
                 },
             },
         ),
@@ -383,9 +368,9 @@ def _list_tools() -> list[Tool]:
             inputSchema={
                 "type": "object",
                 "properties": {
-                    "address": {"type": "integer", "minimum": 0, "description": "Absolute GBA core address."},
+                    "address": {"type": ["integer", "string"], "minimum": 0, "description": "Absolute GBA core address (int or '0x'-prefixed hex string)."},
                     "domain": _DOMAIN_PROP,
-                    "offset": {"type": "integer", "minimum": 0, "description": "Offset within domain (required with `domain`)."},
+                    "offset": {"type": ["integer", "string"], "minimum": 0, "description": "Offset within domain (int or '0x'-prefixed hex string; required with `domain`)"},
                 },
             },
         ),
@@ -396,10 +381,10 @@ def _list_tools() -> list[Tool]:
             inputSchema={
                 "type": "object",
                 "properties": {
-                    "address": {"type": "integer", "minimum": 0, "description": "Absolute GBA core address."},
+                    "address": {"type": ["integer", "string"], "minimum": 0, "description": "Absolute GBA core address (int or '0x'-prefixed hex string)."},
                     "domain": _DOMAIN_PROP,
-                    "offset": {"type": "integer", "minimum": 0, "description": "Offset within domain (required with `domain`)."},
-                    "value": {"type": "integer", "minimum": 0, "maximum": 255},
+                    "offset": {"type": ["integer", "string"], "minimum": 0, "description": "Offset within domain (int or '0x'-prefixed hex string; required with `domain`)"},
+                    "value": {"type": ["integer", "string"], "minimum": 0, "maximum": 255},
                 },
                 "required": ["value"],
             },
@@ -411,10 +396,10 @@ def _list_tools() -> list[Tool]:
             inputSchema={
                 "type": "object",
                 "properties": {
-                    "address": {"type": "integer", "minimum": 0, "description": "Absolute GBA core address."},
+                    "address": {"type": ["integer", "string"], "minimum": 0, "description": "Absolute GBA core address (int or '0x'-prefixed hex string)."},
                     "domain": _DOMAIN_PROP,
-                    "offset": {"type": "integer", "minimum": 0, "description": "Offset within domain (required with `domain`)."},
-                    "value": {"type": "integer", "minimum": 0, "maximum": 65535},
+                    "offset": {"type": ["integer", "string"], "minimum": 0, "description": "Offset within domain (int or '0x'-prefixed hex string; required with `domain`)"},
+                    "value": {"type": ["integer", "string"], "minimum": 0, "maximum": 65535},
                 },
                 "required": ["value"],
             },
@@ -426,10 +411,10 @@ def _list_tools() -> list[Tool]:
             inputSchema={
                 "type": "object",
                 "properties": {
-                    "address": {"type": "integer", "minimum": 0, "description": "Absolute GBA core address."},
+                    "address": {"type": ["integer", "string"], "minimum": 0, "description": "Absolute GBA core address (int or '0x'-prefixed hex string)."},
                     "domain": _DOMAIN_PROP,
-                    "offset": {"type": "integer", "minimum": 0, "description": "Offset within domain (required with `domain`)."},
-                    "value": {"type": "integer", "minimum": 0, "maximum": 4294967295},
+                    "offset": {"type": ["integer", "string"], "minimum": 0, "description": "Offset within domain (int or '0x'-prefixed hex string; required with `domain`)"},
+                    "value": {"type": ["integer", "string"], "minimum": 0, "maximum": 4294967295},
                 },
                 "required": ["value"],
             },
@@ -441,10 +426,10 @@ def _list_tools() -> list[Tool]:
             inputSchema={
                 "type": "object",
                 "properties": {
-                    "start_address": {"type": "integer", "minimum": 0, "description": "Starting GBA core address (absolute)."},
+                    "start_address": {"type": ["integer", "string"], "minimum": 0, "description": "Starting GBA core address (absolute; int or '0x'-prefixed hex string)."},
                     "domain": _DOMAIN_PROP,
-                    "offset": {"type": "integer", "minimum": 0, "description": "Offset within domain (required with `domain`)."},
-                    "length": {"type": "integer", "default": 256, "maximum": 65536},
+                    "offset": {"type": ["integer", "string"], "minimum": 0, "description": "Offset within domain (int or '0x'-prefixed hex string; required with `domain`)"},
+                    "length": {"type": ["integer", "string"], "default": 256, "maximum": 65536},
                 },
             },
         ),
@@ -455,8 +440,8 @@ def _list_tools() -> list[Tool]:
                 "type": "object",
                 "properties": {
                     "region": {"type": "string", "enum": ["wram_full", "iram_full"]},
-                    "start_address": {"type": "integer", "minimum": 0},
-                    "length": {"type": "integer", "default": 256, "maximum": 1048576},
+                    "start_address": {"type": ["integer", "string"], "minimum": 0},
+                    "length": {"type": ["integer", "string"], "default": 256, "maximum": 1048576},
                     "slot": {"type": ["integer", "null"], "minimum": 0, "maximum": 9},
                 },
             },
@@ -466,7 +451,7 @@ def _list_tools() -> list[Tool]:
             description=("Save the active session's state to an mGBA slot (0-9). Slot persists next to the ROM."),
             inputSchema={
                 "type": "object",
-                "properties": {"slot": {"type": "integer", "minimum": 0, "maximum": 9}},
+                "properties": {"slot": {"type": ["integer", "string"], "minimum": 0, "maximum": 9}},
                 "required": ["slot"],
             },
         ),
@@ -475,7 +460,7 @@ def _list_tools() -> list[Tool]:
             description=("Load an mGBA slot (0-9) into the active session (replaces current state)."),
             inputSchema={
                 "type": "object",
-                "properties": {"slot": {"type": "integer", "minimum": 0, "maximum": 9}},
+                "properties": {"slot": {"type": ["integer", "string"], "minimum": 0, "maximum": 9}},
                 "required": ["slot"],
             },
         ),
@@ -489,7 +474,7 @@ def _list_tools() -> list[Tool]:
             description=("Capture a screenshot from the active session and return its absolute path (under <root>/tmp)."),
             inputSchema={"type": "object", "properties": {}},
         ),
-        # ── full API coverage (TOOL.md §3.5): one tool per documented Core method ─────
+        # ── full API coverage: one tool per documented Core method ─────
         # Methods dead in this build still exist as tools; they return
         # [capability_unavailable] errors, never hangs (rule 3).
         Tool(
@@ -498,7 +483,7 @@ def _list_tools() -> list[Tool]:
                          "capability_unavailable (V18/V34); input goes through SendInput externally (ECR-3)."),
             inputSchema={
                 "type": "object",
-                "properties": {"keys": {"type": "integer", "minimum": 0, "maximum": 1023,
+                "properties": {"keys": {"type": ["integer", "string"], "minimum": 0, "maximum": 1023,
                                          "description": "Bitmask of C.GBA_KEY bits (A=0..L=9)."}},
                 "required": ["keys"],
             },
@@ -513,7 +498,7 @@ def _list_tools() -> list[Tool]:
             description=("Return whether one key is pressed (emu:getKey, 0/1). DEAD in this build — returns capability_unavailable."),
             inputSchema={
                 "type": "object",
-                "properties": {"key": {"type": "integer", "minimum": 0, "maximum": 9,
+                "properties": {"key": {"type": ["integer", "string"], "minimum": 0, "maximum": 9,
                                       "description": "C.GBA_KEY index (A=0..L=9)."}},
                 "required": ["key"],
             },
@@ -523,7 +508,7 @@ def _list_tools() -> list[Tool]:
             description=("Press one key (emu:addKey). DEAD in this build — returns capability_unavailable (V18/V34)."),
             inputSchema={
                 "type": "object",
-                "properties": {"key": {"type": "integer", "minimum": 0, "maximum": 9,
+                "properties": {"key": {"type": ["integer", "string"], "minimum": 0, "maximum": 9,
                                       "description": "C.GBA_KEY index (A=0..L=9)."}},
                 "required": ["key"],
             },
@@ -533,7 +518,7 @@ def _list_tools() -> list[Tool]:
             description=("Press multiple keys at once (emu:addKeys, bitmask). DEAD in this build — returns capability_unavailable."),
             inputSchema={
                 "type": "object",
-                "properties": {"keys": {"type": "integer", "minimum": 0, "maximum": 1023,
+                "properties": {"keys": {"type": ["integer", "string"], "minimum": 0, "maximum": 1023,
                                          "description": "Bitmask of C.GBA_KEY bits (A=0..L=9)."}},
                 "required": ["keys"],
             },
@@ -543,7 +528,7 @@ def _list_tools() -> list[Tool]:
             description=("Release one key (emu:clearKey). DEAD in this build — returns capability_unavailable."),
             inputSchema={
                 "type": "object",
-                "properties": {"key": {"type": "integer", "minimum": 0, "maximum": 9,
+                "properties": {"key": {"type": ["integer", "string"], "minimum": 0, "maximum": 9,
                                       "description": "C.GBA_KEY index (A=0..L=9)."}},
                 "required": ["key"],
             },
@@ -553,7 +538,7 @@ def _list_tools() -> list[Tool]:
             description=("Release multiple keys (emu:clearKeys, bitmask). DEAD in this build — returns capability_unavailable."),
             inputSchema={
                 "type": "object",
-                "properties": {"keys": {"type": "integer", "minimum": 0, "maximum": 1023,
+                "properties": {"keys": {"type": ["integer", "string"], "minimum": 0, "maximum": 1023,
                                          "description": "Bitmask of C.GBA_KEY bits (A=0..L=9)."}},
                 "required": ["keys"],
             },
@@ -610,7 +595,7 @@ def _list_tools() -> list[Tool]:
             description=("ROM checksum (emu:checksum; type 0=none, 1=CRC16, 2=CRC32). DEAD in this build — returns capability_unavailable."),
             inputSchema={
                 "type": "object",
-                "properties": {"type": {"type": "integer", "default": 0,
+                "properties": {"type": {"type": ["integer", "string"], "default": 0,
                                      "description": "Checksum type (0=none, 1=CRC16, 2=CRC32)."}},
             },
         ),
@@ -629,7 +614,7 @@ def _list_tools() -> list[Tool]:
                 "type": "object",
                 "properties": {
                     "path": {"type": "string", "description": "Absolute path under <root>/tmp (R1)."},
-                    "flags": {"type": "integer", "default": 31, "description": "Save flags (1=state, 2=screenshot, 4=audio)."},
+                    "flags": {"type": ["integer", "string"], "default": 31, "description": "Save flags (1=state, 2=screenshot, 4=audio)."},
                 },
                 "required": ["path"],
             },
@@ -642,7 +627,7 @@ def _list_tools() -> list[Tool]:
                 "type": "object",
                 "properties": {
                     "path": {"type": "string", "description": "Absolute path under <root>/tmp (R1)."},
-                    "flags": {"type": "integer", "default": 29, "description": "Load flags (1=state, 2=screenshot, 8=audio)."},
+                    "flags": {"type": ["integer", "string"], "default": 29, "description": "Load flags (1=state, 2=screenshot, 8=audio)."},
                 },
                 "required": ["path"],
             },
@@ -656,7 +641,7 @@ def _list_tools() -> list[Tool]:
                 "type": "object",
                 "properties": {
                     "path": {"type": "string", "description": "Relative filename in mGBA's cwd (no separators)."},
-                    "flags": {"type": "integer", "default": 31, "description": "Save flags (1=state, 2=screenshot, 4=audio)."},
+                    "flags": {"type": ["integer", "string"], "default": 31, "description": "Save flags (1=state, 2=screenshot, 4=audio)."},
                 },
                 "required": ["path"],
             },
@@ -669,7 +654,7 @@ def _list_tools() -> list[Tool]:
                 "type": "object",
                 "properties": {
                     "path": {"type": "string", "description": "Absolute path under <root>/tmp (R1) with the buffer bytes."},
-                    "flags": {"type": "integer", "default": 29, "description": "Load flags (1=state, 2=screenshot, 8=audio)."},
+                    "flags": {"type": ["integer", "string"], "default": 29, "description": "Load flags (1=state, 2=screenshot, 8=audio)."},
                 },
                 "required": ["path"],
             },
@@ -721,7 +706,7 @@ def _list_tools() -> list[Tool]:
                 "type": "object",
                 "properties": {
                     "regName": {"type": "string", "description": "Register name (e.g. 'pc', 'sp', 'a')."},
-                    "value": {"type": "integer", "minimum": 0, "maximum": 4294967295},
+                    "value": {"type": ["integer", "string"], "minimum": 0, "maximum": 4294967295},
                 },
                 "required": ["regName", "value"],
             },
@@ -777,7 +762,7 @@ def _list_tools() -> list[Tool]:
             description=("Remove a previously registered callback by cbid (callbacks:remove)."),
             inputSchema={
                 "type": "object",
-                "properties": {"cbid": {"type": "integer", "description": "Callback id from mgba_session_add_callback."}},
+                "properties": {"cbid": {"type": ["integer", "string"], "description": "Callback id from mgba_session_add_callback."}},
                 "required": ["cbid"],
             },
         ),
@@ -805,7 +790,7 @@ def _list_tools() -> list[Tool]:
                          "(C.GBA_KEY: A=0, B=1, Select=2, Start=3, Right=4, Left=5, Up=6, Down=7, R=8, L=9)."),
             inputSchema={
                 "type": "object",
-                "properties": {"mask": {"type": "integer", "minimum": 0, "maximum": 1023}},
+                "properties": {"mask": {"type": ["integer", "string"], "minimum": 0, "maximum": 1023}},
                 "required": ["mask"],
             },
         ),
@@ -815,7 +800,7 @@ def _list_tools() -> list[Tool]:
                          "(C.GBA_KEY: A=0, B=1, Select=2, Start=3, Right=4, Left=5, Up=6, Down=7, R=8, L=9)."),
             inputSchema={
                 "type": "object",
-                "properties": {"bits": {"type": "array", "items": {"type": "integer", "minimum": 0, "maximum": 9},
+                "properties": {"bits": {"type": "array", "items": {"type": ["integer", "string"], "minimum": 0, "maximum": 9},
                                      "description": "Bit indices to set.", "minItems": 1}},
                 "required": ["bits"],
             },
@@ -840,12 +825,18 @@ def _list_tools() -> list[Tool]:
                 "properties": {
                     "dump_file": {"type": "string", "description": "Path to dump file (absolute, under <root>/tmp)."},
                     "pattern": {"type": "string", "description": "Hex string ('CD 96 42' or 'CD9642')."},
-                    "max_results": {"type": "integer", "default": 50, "maximum": 1000},
+                    "max_results": {"type": ["integer", "string"], "default": 50, "maximum": 1000},
                 },
                 "required": ["dump_file", "pattern"],
             },
         ),
     ]
+    # Game profiles register additional tools; fail fast on name collisions.
+    try:
+        tools.extend(all_profile_tools({t.name for t in tools}))
+    except ProfileStartupError as e:
+        raise SystemExit(f"game profile error at startup: {e}")
+    return tools
 
 
 @server.list_tools()
@@ -934,7 +925,7 @@ def _shot(result, name: str = "screenshot.png") -> bytes | None:
     return None
 
 
-# ── RAM dump file helpers (mgba_ram_diff / mgba_ram_search; PLAN_A A3) ──────
+# ── RAM dump file helpers (mgba_ram_diff / mgba_ram_search) ──────
 
 def _parse_dump_file(path: Path) -> tuple[int, bytes]:
     """Parse an xxd-style dump file (our format: '<ADDR>: <16 hex bytes>  <ascii>').
@@ -1016,21 +1007,29 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> CallToolResult:
     """Dispatch a tool call. Emulator-backed tools run in worker threads (W4)."""
     emu = get_emulator()
 
+    # Default-ROM resolution (§4.4): explicit arg > active session's loaded ROM
+    # (profile basename match) > single profile default.
+    session = _get_session()
+    resolved_rom = resolve_rom(arguments.get("rom_path"), active_rom=session.loaded_rom)
+    if resolved_rom is not None:
+        arguments["rom_path"] = str(resolved_rom)
+
     if name == "mgba_run":
+        frames = parse_int(arguments.get("frames", 60), "frames")
         result = await asyncio.to_thread(
             emu.run_frames, arguments.get("rom_path"),
-            frames=int(arguments.get("frames", 60)),
+            frames=frames,
             screenshot=bool(arguments.get("screenshot", True)))
         if not result.success:
             return _error_result(result)
-        text = (f"Ran {int(arguments.get('frames', 60))} frames (~{int(arguments.get('frames', 60))/60:.1f}s). "
+        text = (f"Ran {frames} frames (~{frames/60:.1f}s). "
                 f"Wall time {result.duration_s:.1f}s incl. cold boot.\n{result.output}")
         return _result_content(text, [result.screenshot] if result.screenshot else [])
 
     elif name == "mgba_read_memory":
-        addrs = [int(a) for a in arguments["addresses"]]
+        addrs = [parse_int(a, "address") for a in arguments["addresses"]]
         result = await asyncio.to_thread(emu.read_memory, arguments.get("rom_path"), addrs,
-                                         frames=int(arguments.get("frames", 60)))
+                                         frames=parse_int(arguments.get("frames", 60), "frames"))
         if not (result.success and result.data):
             return _error_result(result)
         lines = ["Memory reads (GBA core addresses):"]
@@ -1041,10 +1040,10 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> CallToolResult:
                                [result.screenshot] if result.screenshot else [])
 
     elif name == "mgba_read_range":
-        start = int(arguments["start_address"])
-        length = int(arguments.get("length", 256))
+        start = parse_int(arguments["start_address"], "start_address")
+        length = parse_int(arguments.get("length", 256), "length")
         result = await asyncio.to_thread(emu.read_range, arguments.get("rom_path"), start, length,
-                                         frames=int(arguments.get("frames", 30)))
+                                         frames=parse_int(arguments.get("frames", 30), "frames"))
         if not (result.success and result.data):
             return _error_result(result)
         data: list[int] = result.data["data"]
@@ -1058,9 +1057,9 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> CallToolResult:
         return _result_content("\n".join(lines), [result.screenshot] if result.screenshot else [])
 
     elif name == "mgba_dump_oam":
-        oam_base = int(arguments.get("oam_base", 0x04001000))
+        oam_base = parse_int(arguments.get("oam_base", 0x04001000), "oam_base")
         result = await asyncio.to_thread(emu.dump_oam, arguments.get("rom_path"),
-                                         frames=int(arguments.get("frames", 60)), oam_base=oam_base)
+                                         frames=parse_int(arguments.get("frames", 60), "frames"), oam_base=oam_base)
         if not (result.success and result.data):
             return _error_result(result)
         lines = [f"OAM @ 0x{oam_base:08X} â€” 40 slots (GBA layout):",
@@ -1072,31 +1071,9 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> CallToolResult:
         text = "\n".join(lines + rows)
         return _result_content(text + "\n" + result.output, [result.screenshot] if result.screenshot else [])
 
-    elif name == "mgba_dump_entities":
-        boss = arguments.get("boss_flag_address")
-        result = await asyncio.to_thread(
-            emu.dump_entities, arguments.get("rom_path"),
-            entity_base=int(arguments.get("entity_base", 0x0300C200)),
-            entity_size=int(arguments.get("entity_size", 24)),
-            entity_count=min(int(arguments.get("entity_count", 10)), 64),
-            boss_flag_address=(int(boss) if boss is not None else None),
-            frames=int(arguments.get("frames", 60)))
-        if not (result.success and result.data):
-            return _error_result(result)
-        lines = []
-        if "boss_flag" in result.data:
-            lines.append(f"Boss flag: {result.data['boss_flag']}")
-        for ent in result.data["entities"]:
-            b = [int(x) for x in ent["bytes"]]
-            if any(x != 0 for x in b):
-                hex_str = " ".join(f"{x:02X}" for x in b[:16])
-                lines.append(f"  Entity {ent['index']} @ {ent['address']}: {hex_str}")
-        text = "\n".join(lines) if lines else "(all entity slots zero at the given base â€” it's a hint address)"
-        return _result_content(text + "\n" + result.output, [result.screenshot] if result.screenshot else [])
-
     elif name == "mgba_run_lua":
         result = await asyncio.to_thread(emu.run_lua_script, arguments.get("rom_path"),
-                                         arguments["script"], timeout=float(arguments.get("timeout", 30)))
+                                         arguments["script"], timeout=parse_int(arguments.get("timeout", 30), "timeout"))
         lines = []
         if result.success:
             lines.append("Lua script completed.")
@@ -1107,10 +1084,14 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> CallToolResult:
         return _error_result(result)
 
     elif name == "mgba_xxd":
-        # V28 fix: Path("") == "." would skip the DEFAULT_ROM fallback — same pattern as mgba_search_bytes.
-        rom = Path(arguments.get("rom_path") or str(DEFAULT_ROM))
-        offset = int(arguments.get("offset", 0))
-        length = min(int(arguments.get("length", 256)), 4096)
+        # ROM resolved at dispatch top (§4.4); None means no default configured.
+        rom = arguments.get("rom_path")
+        if not rom:
+            return CallToolResult(content=[TextContent(type="text", text=(
+                "no ROM given and no default configured; pass rom_path or register a game profile with a default"))], isError=True)
+        rom = Path(rom)
+        offset = parse_int(arguments.get("offset", 0), "offset")
+        length = min(parse_int(arguments.get("length", 256), "length"), 4096)
         disassemble = bool(arguments.get("disassemble", False))
         try:
             with open(rom, "rb") as f:
@@ -1135,10 +1116,14 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> CallToolResult:
             return CallToolResult(content=[TextContent(type="text", text=f"Error: {e}")], isError=True)
 
     elif name == "mgba_search_bytes":
-        rom = Path(arguments.get("rom_path") or str(DEFAULT_ROM))
+        rom = arguments.get("rom_path")
+        if not rom:
+            return CallToolResult(content=[TextContent(type="text", text=(
+                "no ROM given and no default configured; pass rom_path or register a game profile with a default"))], isError=True)
+        rom = Path(rom)
         pattern_str = arguments["pattern"].replace(" ", "").upper()
-        start_offset = int(arguments.get("start_offset", 0))
-        max_results = min(int(arguments.get("max_results", 50)), 1000)
+        start_offset = parse_int(arguments.get("start_offset", 0), "start_offset")
+        max_results = min(parse_int(arguments.get("max_results", 50), "max_results"), 1000)
         try:
             pattern = bytes.fromhex(pattern_str)
             rom_data = rom.read_bytes()
@@ -1162,13 +1147,13 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> CallToolResult:
             return CallToolResult(content=[TextContent(type="text", text=f"Error: {e}")], isError=True)
 
     elif name == "mgba_run_sequence":
-        frames = int(arguments.get("frames", 300))
+        frames = parse_int(arguments.get("frames", 300), "frames")
         timeout = arguments.get("timeout")
         result = await asyncio.to_thread(
             emu.run_sequence, arguments.get("rom_path"), frames=frames,
-            capture_every=int(arguments.get("capture_every", 30)),
-            max_screenshots=min(int(arguments.get("max_screenshots", 5)), 8),
-            timeout=(float(timeout) if timeout else None))
+            capture_every=parse_int(arguments.get("capture_every", 30), "capture_every"),
+            max_screenshots=min(parse_int(arguments.get("max_screenshots", 5), "max_screenshots"), 8),
+            timeout=(float(parse_int(timeout, "timeout")) if timeout is not None else None))
         if not (result.success and result.data):
             return _error_result(result)
         d = result.data
@@ -1195,8 +1180,8 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> CallToolResult:
 
     elif name == "mgba_save_slot":
         result = await asyncio.to_thread(emu.state_slot_save, arguments.get("rom_path"),
-                                         slot=int(arguments["slot"]),
-                                         frames_before=int(arguments.get("frames_before", 60)))
+                                         slot=parse_int(arguments["slot"], "slot"),
+                                         frames_before=parse_int(arguments.get("frames_before", 60), "frames_before"))
         if not (result.success and result.data):
             return _error_result(result)
         rom_note = ""
@@ -1210,9 +1195,9 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> CallToolResult:
     elif name == "mgba_load_slot":
         rb = arguments.get("readback_address")
         result = await asyncio.to_thread(emu.state_slot_load, arguments.get("rom_path"),
-                                         slot=int(arguments["slot"]),
-                                         frames_before=int(arguments.get("frames_before", 30)),
-                                         readback_addr=(int(rb) if rb is not None else None))
+                                         slot=parse_int(arguments["slot"], "slot"),
+                                         frames_before=parse_int(arguments.get("frames_before", 30), "frames_before"),
+                                         readback_addr=(parse_int(rb, "readback_address") if rb is not None else None))
         if not (result.success and result.data):
             return _error_result(result)
         lines = [f"Slot {arguments['slot']} loaded: {result.data.get('loaded')}"]
@@ -1238,16 +1223,16 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> CallToolResult:
                                                         text="provide `region` or both `start_address` + `length`")],
                                   isError=True)
         try:
-            start_address = int(start_address)
-            length = int(length)
-            slot = int(slot) if slot is not None else None
+            start_address = parse_int(start_address, "start_address")
+            length = parse_int(length, "length")
+            slot = parse_int(slot, "slot") if slot is not None else None
         except (TypeError, ValueError) as e:
             return CallToolResult(content=[TextContent(type="text", text=f"bad argument: {e}")], isError=True)
         if not (1 <= length <= 1048576):
             return CallToolResult(content=[TextContent(type="text",
                                                         text="length must be in [1, 1048576]")], isError=True)
         result = await asyncio.to_thread(emu.dump_ram, arguments.get("rom_path"), start_address,
-                                         length, frames=int(arguments.get("frames", 60)), slot=slot)
+                                         length, frames=parse_int(arguments.get("frames", 60), "frames"), slot=slot)
         if not (result.success and result.data):
             return _error_result(result)
         # Lua wrote dump.hex in the run scratch dir — move it into tmp/planA/dumps.
@@ -1310,9 +1295,10 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> CallToolResult:
     elif name in ("mgba_session_read8", "mgba_session_read16", "mgba_session_read32"):
         m = re.match(r"mgba_session_(read|write)(\d+)$", name)
         width = int(m.group(2))
-        address = arguments.get("address")
+        address_arg = arguments.get("address")
+        address = parse_int(address_arg, "address") if address_arg is not None else None
         domain = arguments.get("domain")
-        offset = int(arguments.get("offset", 0))
+        offset = parse_int(arguments.get("offset", 0), "offset")
         if (address is not None) == (domain is not None):
             return CallToolResult(content=[TextContent(type="text",
                                                         text="provide exactly one of `address` or `domain`+`offset`")],
@@ -1329,10 +1315,11 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> CallToolResult:
     elif name in ("mgba_session_write8", "mgba_session_write16", "mgba_session_write32"):
         m = re.match(r"mgba_session_(read|write)(\d+)$", name)
         width = int(m.group(2))
-        address = arguments.get("address")
+        address_arg = arguments.get("address")
+        address = parse_int(address_arg, "address") if address_arg is not None else None
         domain = arguments.get("domain")
-        offset = int(arguments.get("offset", 0))
-        value = int(arguments["value"])
+        offset = parse_int(arguments.get("offset", 0), "offset")
+        value = parse_int(arguments["value"], "value")
         mask = (1 << (width * 8)) - 1
         if not (0 <= value <= mask):
             return CallToolResult(content=[TextContent(type="text",
@@ -1349,10 +1336,11 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> CallToolResult:
         return _result_content(f"Wrote {value} (0x{value:X}) to {loc} (session). [state-changing]")
 
     elif name == "mgba_session_read_range":
-        start = arguments.get("start_address")
+        start_arg = arguments.get("start_address")
+        start = parse_int(start_arg, "start_address") if start_arg is not None else None
         domain = arguments.get("domain")
-        offset = int(arguments.get("offset", 0))
-        length = int(arguments.get("length", 256))
+        offset = parse_int(arguments.get("offset", 0), "offset")
+        length = parse_int(arguments.get("length", 256), "length")
         if not (1 <= length <= 65536):
             return CallToolResult(content=[TextContent(type="text",
                                                         text="length must be in [1, 65536]")], isError=True)
@@ -1392,9 +1380,9 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> CallToolResult:
                                                         text="provide `region` or both `start_address` + `length`")],
                                   isError=True)
         try:
-            start_address = int(start_address)
-            length = int(length)
-            slot = int(slot) if slot is not None else None
+            start_address = parse_int(start_address, "start_address")
+            length = parse_int(length, "length")
+            slot = parse_int(slot, "slot") if slot is not None else None
         except (TypeError, ValueError) as e:
             return CallToolResult(content=[TextContent(type="text", text=f"bad argument: {e}")], isError=True)
         if not (1 <= length <= 1048576):
@@ -1422,7 +1410,7 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> CallToolResult:
         return _result_content("\n".join(lines))
 
     elif name in ("mgba_session_save_slot", "mgba_session_load_slot"):
-        slot = int(arguments["slot"])
+        slot = parse_int(arguments["slot"], "slot")
         is_save = "save" in name
         async with _session_lock:
             sess = _get_session()
@@ -1485,10 +1473,10 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> CallToolResult:
             except BridgeError as e:
                 return CallToolResult(content=[TextContent(type="text", text=f"bridge: {e}")], isError=True)
 
-    # ── full API coverage (TOOL.md §3.5): one tool per documented Core method ─────
+    # ── full API coverage: one tool per documented Core method ─────
 
     elif name == "mgba_session_set_keys":
-        keys = int(arguments["keys"])
+        keys = parse_int(arguments["keys"], "keys")
         if not (0 <= keys <= 1023):
             return CallToolResult(content=[TextContent(type="text", text="keys must be in [0, 1023]")], isError=True)
         res, err = await _session_call(lambda s: s.set_keys(keys))
@@ -1504,14 +1492,14 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> CallToolResult:
         return _result_content(f"get_keys (session): {res} (0x{int(res):X}); set keys: {bits or 'none'}")
 
     elif name == "mgba_session_get_key":
-        key = int(arguments["key"])
+        key = parse_int(arguments["key"], "key")
         res, err = await _session_call(lambda s: s.get_key(key))
         if err is not None:
             return err
         return _result_content(f"get_key({key}) (session): {res}")
 
     elif name in ("mgba_session_add_key", "mgba_session_clear_key"):
-        key = int(arguments["key"])
+        key = parse_int(arguments["key"], "key")
         if not (0 <= key <= 9):
             return CallToolResult(content=[TextContent(type="text", text=f"key index out of range (0-9): {key}")],
                                   isError=True)
@@ -1521,7 +1509,7 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> CallToolResult:
         return _result_content(f"{name.replace('mgba_session_', '')}({key}) (session).")
 
     elif name in ("mgba_session_add_keys", "mgba_session_clear_keys"):
-        keys = int(arguments["keys"])
+        keys = parse_int(arguments["keys"], "keys")
         if not (0 <= keys <= 1023):
             return CallToolResult(content=[TextContent(type="text", text="keys must be in [0, 1023]")], isError=True)
         res, err = await _session_call(lambda s: getattr(s, name.replace("mgba_session_", ""))(keys))
@@ -1544,7 +1532,7 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> CallToolResult:
         return _result_content(f"{name.replace('mgba_session_', '')} (session): {res}")
 
     elif name == "mgba_session_checksum":
-        ctype = int(arguments.get("type", 0))
+        ctype = parse_int(arguments.get("type", 0), "type")
         res, err = await _session_call(lambda s: s.checksum(ctype))
         if err is not None:
             return err
@@ -1558,7 +1546,7 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> CallToolResult:
 
     elif name in ("mgba_session_save_state_file", "mgba_session_load_state_file"):
         path = arguments.get("path")
-        flags = int(arguments.get("flags", 31 if "save" in name else 29))
+        flags = parse_int(arguments.get("flags", 31 if "save" in name else 29), "flags")
         res, err = await _session_call(lambda s: getattr(s, name.replace("mgba_session_", ""))(path, flags))
         if err is not None:
             return err
@@ -1566,7 +1554,7 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> CallToolResult:
 
     elif name == "mgba_session_save_state_buffer":
         path = arguments.get("path")
-        flags = int(arguments.get("flags", 31))
+        flags = parse_int(arguments.get("flags", 31), "flags")
         if not path:
             return CallToolResult(content=[TextContent(type="text", text="path required (relative to mGBA cwd)")],
                                   isError=True)
@@ -1582,7 +1570,7 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> CallToolResult:
 
     elif name == "mgba_session_load_state_buffer":
         path = arguments.get("path")
-        flags = int(arguments.get("flags", 29))
+        flags = parse_int(arguments.get("flags", 29), "flags")
         res, err = await _session_call(lambda s: s.load_state_buffer(path, flags))
         if err is not None:
             return err
@@ -1618,7 +1606,7 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> CallToolResult:
 
     elif name == "mgba_session_write_register":
         reg = arguments.get("regName")
-        value = int(arguments["value"])
+        value = parse_int(arguments["value"], "value")
         res, err = await _session_call(lambda s: s.write_register(reg, value))
         if err is not None:
             return err
@@ -1647,7 +1635,7 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> CallToolResult:
                                "collect them with mgba_session_collect_files.")
 
     elif name == "mgba_session_remove_callback":
-        cbid = int(arguments["cbid"])
+        cbid = parse_int(arguments["cbid"], "cbid")
         res, err = await _session_call(lambda s: s.remove_callback(cbid))
         if err is not None:
             return err
@@ -1678,7 +1666,7 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> CallToolResult:
         return _result_content("\n".join(lines))
 
     elif name == "mgba_util_expand_bitmask":
-        mask = int(arguments["mask"])
+        mask = parse_int(arguments["mask"], "mask")
         if not (0 <= mask <= 1023):
             return CallToolResult(content=[TextContent(type="text", text="mask must be in [0, 1023]")], isError=True)
         bits = [i for i in range(10) if (mask >> i) & 1]
@@ -1687,7 +1675,7 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> CallToolResult:
         return _result_content(f"Bitmask {mask} (0x{mask:X}) = set bits {[f'{names[b]}' for b in bits] or 'none'}")
 
     elif name == "mgba_util_make_bitmask":
-        bits = [int(b) for b in arguments.get("bits", [])]
+        bits = [parse_int(b, "bit") for b in arguments.get("bits", [])]
         if not bits:
             return CallToolResult(content=[TextContent(type="text", text="bits must be a non-empty list")], isError=True)
         for b in bits:
@@ -1712,17 +1700,28 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> CallToolResult:
     elif name == "mgba_ram_search":
         try:
             pf = _assert_scratch_path(arguments["dump_file"])
-            max_results = min(int(arguments.get("max_results", 50)), 1000)
+            max_results = min(parse_int(arguments.get("max_results", 50), "max_results"), 1000)
             text = _ram_search_text(pf, arguments["pattern"], max_results)
         except (OSError, ValueError) as e:
             return CallToolResult(content=[TextContent(type="text", text=f"Error: {e}")], isError=True)
         return _result_content(text)
+
+    elif name in profile_dispatch_table():
+        # Game-profile tools: name → (profile instance, bound method).
+        profile_cls, _ = profile_dispatch_table()[name]
+        return await invoke_profile_tool(profile_cls, name, arguments)
 
     else:
         return CallToolResult(content=[TextContent(type="text", text=f"Unknown tool: {name}")], isError=True)
 
 
 def main() -> None:
+    # Fail fast on malformed game profiles before serving.
+    try:
+        get_profiles()
+    except ProfileStartupError as e:
+        raise SystemExit(f"game profile error at startup: {e}")
+
     async def run():
         async with stdio_server() as (read_stream, write_stream):
             try:

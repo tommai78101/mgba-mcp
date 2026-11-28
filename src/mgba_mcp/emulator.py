@@ -43,6 +43,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
+from .games import resolve_rom
+
 IS_WINDOWS = sys.platform == "win32"
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]  # src/mgba_mcp/emulator.py → repo root
@@ -55,16 +57,21 @@ SCRIPT_LOADED_DEADLINE_S = 15.0  # top-level Lua normally precedes the first fra
                                  # variance up to ~13 s (p3) ⇒ keep a margin above worst case
 DEFAULT_TIMEOUT_S = 60
 READ_RANGE_MAX = 8192            # readRange is fast (V18); per-byte era is over
-DUMP_RAM_MAX = 1048576           # 1 MiB max region dump (PLAN_A A1)
+DUMP_RAM_MAX = 1048576           # 1 MiB max region dump
 
 
 def find_mgba() -> Path:
-    """Binary discovery (W1): env MGBA_MCP_MGBA > <root>\\build-win64\\mGBA.exe > PATH candidates."""
-    env = os.environ.get("MGBA_MCP_MGBA")
+    """Binary discovery: env MGBA_PATH > <root>\\build-win64\\mGBA.exe > PATH candidates.
+
+    MGBA_PATH is the supported way to point at the mGBA executable (v0.10.0+ required);
+    the in-repo build and PATH are fallbacks for development checkouts.
+    """
+    env = os.environ.get("MGBA_PATH")
     if env:
-        p = Path(env)
+        # Tolerate values quoted on the outside (common when set via Windows GUI).
+        p = Path(env.strip().strip('"'))
         if not p.exists():
-            raise FileNotFoundError(f"MGBA_MCP_MGBA set but missing: {p}")
+            raise FileNotFoundError(f"MGBA_PATH set but missing: {p}")
         return p
     if DEFAULT_MGBA_PATH.exists():
         return DEFAULT_MGBA_PATH
@@ -73,7 +80,7 @@ def find_mgba() -> Path:
         if found:
             return Path(found)
     raise FileNotFoundError(
-        f"no mGBA binary found (looked at {DEFAULT_MGBA_PATH} and PATH); set MGBA_MCP_MGBA")
+        f"no mGBA binary found (looked at {DEFAULT_MGBA_PATH} and PATH); set MGBA_PATH")
 
 
 def find_bios() -> Optional[Path]:
@@ -253,7 +260,7 @@ end)
 
 def build_dump_ram_lua(start_addr: int, length: int, frames: int = 1,
                        slot: Optional[int] = None) -> str:
-    """Bulk region dump (PLAN_A A1): read via emu:readRange in 64 KB chunks and write xxd-style
+    """Bulk region dump: read via emu:readRange in 64 KB chunks and write xxd-style
     hex lines to dump.hex in the run scratch dir. Loads `slot` before dumping if given.
     Chunk size is a multiple of 16 so every chunk aligns with a hex line."""
     slot_block = ""
@@ -341,8 +348,9 @@ end)
 
 def build_dump_entities_lua(frames: int, base: int, size: int, count: int,
                             boss_flag_addr: Optional[int]) -> str:
-    """Dump entity/actor hints from WRAM. Params are GAME-SPECIFIC HINTS (§12.4): default base
-    is the RCR-EX-era guess mapped into GBA core space (0x0300C200). Boss flag optional, OFF by default."""
+    """Dump entity/actor hints from WRAM. Params are GAME-SPECIFIC HINTS (§12.4): the base
+    address is supplied by the caller (each game profile supplies its own); boss flag
+    optional, OFF when not provided."""
     boss_block = ""
     if boss_flag_addr is not None:
         boss_block = f"""
@@ -593,11 +601,13 @@ class MGBAEmulator:
                                       output=f"pre-flight: ROM check failed for {rom_path}")
             rom_arg = str(rp)
         else:
-            default_rom = PROJECT_ROOT / "rom" / "River City Ransom EX (USA).gba"
-            if not default_rom.exists():
+            # §4.4: loaded-ROM match (active session) → single profile default.
+            resolved_rom = resolve_rom(None)
+            if resolved_rom is None or not resolved_rom.exists():
                 return EmulatorResult(success=False, error_class="rom-missing",
-                                      error=f"no ROM given and no default ROM at {default_rom}")
-            rom_arg = str(default_rom)
+                                      error=("no ROM given and no default configured; "
+                                             "pass rom_path or register a game profile with a default"))
+            rom_arg = str(resolved_rom)
 
         scratch = self._make_scratch(tag)
         lua_file = scratch / "script.lua"
@@ -773,7 +783,7 @@ class MGBAEmulator:
 
     def dump_ram(self, rom_path: Optional[str], start_addr: int, length: int, frames: int = 60,
                  slot: Optional[int] = None, timeout: float = DEFAULT_TIMEOUT_S) -> EmulatorResult:
-        """Bulk region dump (PLAN_A A1): Lua reads via readRange in chunks and writes an
+        """Bulk region dump: Lua reads via readRange in chunks and writes an
         xxd-style hex file (dump.hex) to scratch. Loads `slot` before dumping if given."""
         if not (1 <= length <= DUMP_RAM_MAX):
             return EmulatorResult(success=False, error_class="bad-args",
@@ -786,9 +796,8 @@ class MGBAEmulator:
                  timeout: float = DEFAULT_TIMEOUT_S) -> EmulatorResult:
         return self._run_with_lua("oam", build_dump_oam_lua(frames, oam_base), rom_path, timeout)
 
-    def dump_entities(self, rom_path: Optional[str], entity_base: int = 0x0300C200,
-                      entity_size: int = 24, entity_count: int = 10,
-                      boss_flag_address: Optional[int] = None, frames: int = 60,
+    def dump_entities(self, rom_path: Optional[str], entity_base: int, entity_size: int,
+                      entity_count: int, boss_flag_address: Optional[int] = None, frames: int = 60,
                       timeout: float = DEFAULT_TIMEOUT_S) -> EmulatorResult:
         return self._run_with_lua("entities",
                                   build_dump_entities_lua(frames, entity_base, entity_size,

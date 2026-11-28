@@ -1,4 +1,9 @@
-"""Test the MGBAEmulator wrapper."""
+"""Test the MGBAEmulator wrapper (game-neutral core tests).
+
+Test ROM/slot resolution follows the §4.5 resolver in mgba_mcp.games:
+MGBA_MCP_TEST_ROM env var → registered game profile's default. Game-specific
+assertions live in per-game test folders.
+"""
 
 import sys
 from pathlib import Path
@@ -6,7 +11,26 @@ from pathlib import Path
 # Add parent to path for imports
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
-from mgba_mcp.emulator import MGBAEmulator, validate_png
+from mgba_mcp.emulator import MGBAEmulator, validate_and_normalize_png  # noqa: E402
+from mgba_mcp.games import resolve_test_rom  # noqa: E402
+
+# Project root (for tmp/ scratch paths only).
+PROJECT_ROOT = Path(__file__).parent.parent
+
+
+def _resolve():
+    """Resolve the test ROM + slot per §4.5; fail fast with a clear message."""
+    rom, slot = resolve_test_rom()
+    return rom, slot
+
+
+ROM_PATH, SLOT_NUMBER = _resolve()
+
+
+def validate_png(data: bytes) -> bool:
+    """Compat wrapper for the current validation API (returns (bytes|None, str))."""
+    ok, _ = validate_and_normalize_png(data)
+    return ok is not None
 
 
 def test_validate_png():
@@ -38,7 +62,7 @@ def test_validate_png():
     ]
 
     # Try to load a real PNG from the tmp directory for more realistic testing
-    test_png_path = Path(__file__).parent.parent.parent / "tmp/test_screenshot.png"
+    test_png_path = PROJECT_ROOT / "tmp/test_screenshot.png"
     if test_png_path.exists():
         real_png = test_png_path.read_bytes()
         test_cases.append((real_png, True, "real screenshot from test"))
@@ -61,7 +85,7 @@ def test_corrupted_screenshot_handling():
     """Test that corrupted screenshots don't get returned."""
     print("Testing corrupted screenshot handling...")
 
-    rom_path = Path(__file__).parent.parent.parent / "rom/working/penta_dragon_dx_FIXED.gb"
+    rom_path = ROM_PATH
     if not rom_path.exists():
         print(f"  ROM not found: {rom_path}")
         return True  # Skip test if ROM not available
@@ -83,12 +107,12 @@ def test_corrupted_screenshot_handling():
             print(f"  No screenshot returned (error: {result.error})")
             return False
     finally:
-        emu.cleanup()
+        pass  # MGBAEmulator cleans up each cold-boot run internally
 
 
 def test_run_frames():
     """Test running for a fixed number of frames."""
-    rom_path = Path(__file__).parent.parent.parent / "rom/working/penta_dragon_dx_FIXED.gb"
+    rom_path = ROM_PATH
     if not rom_path.exists():
         print(f"ROM not found: {rom_path}")
         return False
@@ -104,33 +128,28 @@ def test_run_frames():
 
         if result.screenshot:
             # Save for inspection
-            out_path = Path(__file__).parent.parent.parent / "tmp/test_screenshot.png"
+            out_path = PROJECT_ROOT / "tmp/test_screenshot.png"
             out_path.write_bytes(result.screenshot)
             print(f"  Saved screenshot to {out_path}")
 
         return result.success and result.screenshot is not None
     finally:
-        emu.cleanup()
+        pass  # MGBAEmulator cleans up each cold-boot run internally
 
 
 def test_dump_oam():
-    """Test OAM dump with savestate."""
-    rom_path = Path(__file__).parent.parent.parent / "rom/working/penta_dragon_dx_FIXED.gb"
-    ss_path = Path(__file__).parent.parent.parent / "rom/working/penta_dragon_dx_FIXED.ss1"
+    """Test OAM dump (cold boot)."""
+    rom_path = ROM_PATH
 
     if not rom_path.exists():
         print(f"ROM not found: {rom_path}")
         return False
-    if not ss_path.exists():
-        print(f"Savestate not found (optional): {ss_path}")
-        ss_path = None
-    else:
-        ss_path = str(ss_path)
-
+    # Note: the current dump_oam API has no savestate parameter (cold boot only);
+    # slot-anchored dumps are available via MGBAEmulator.dump_ram(slot=...).
     emu = MGBAEmulator()
     try:
         print(f"Testing dump_oam...")
-        result = emu.dump_oam(str(rom_path), savestate_path=ss_path, frames_before_dump=30)
+        result = emu.dump_oam(str(rom_path), frames=30)
 
         print(f"  Success: {result.success}")
         print(f"  Data: {result.data is not None}")
@@ -142,35 +161,12 @@ def test_dump_oam():
 
         return result.success
     finally:
-        emu.cleanup()
-
-
-def test_read_memory():
-    """Test memory reading."""
-    rom_path = Path(__file__).parent.parent.parent / "rom/working/penta_dragon_dx_FIXED.gb"
-
-    if not rom_path.exists():
-        print(f"ROM not found: {rom_path}")
-        return False
-
-    emu = MGBAEmulator()
-    try:
-        print(f"Testing read_memory...")
-        # Read boss flag and some OAM
-        result = emu.read_memory(str(rom_path), addresses=[0xFFBF, 0xFE00, 0xFE01], frames_before_read=30)
-
-        print(f"  Success: {result.success}")
-        print(f"  Data: {result.data}")
-        print(f"  Error: {result.error}")
-
-        return result.success and result.data is not None
-    finally:
-        emu.cleanup()
+        pass  # MGBAEmulator cleans up each cold-boot run internally
 
 
 if __name__ == "__main__":
     print("=" * 50)
-    print("mGBA Emulator Wrapper Tests")
+    print("mGBA Emulator Wrapper Tests (core)")
     print("=" * 50)
 
     tests = [
@@ -178,7 +174,6 @@ if __name__ == "__main__":
         ("corrupted_screenshot_handling", test_corrupted_screenshot_handling),
         ("run_frames", test_run_frames),
         ("dump_oam", test_dump_oam),
-        ("read_memory", test_read_memory),
     ]
 
     results = []
