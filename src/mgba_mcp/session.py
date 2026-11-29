@@ -311,7 +311,7 @@ class BridgeSession:
     def reset(self):
         return self._rpc(lambda: self.client.reset())
 
-    def save_state_file(self, path: str, flags: int = 31):
+    def save_state_file(self, path: str, flags: int = 0):
         return self._rpc(lambda: self.client.save_state_file(path, flags))
 
     def load_state_file(self, path: str, flags: int = 29):

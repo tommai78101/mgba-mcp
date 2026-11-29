@@ -17,8 +17,8 @@ from mcp.types import CallToolResult
 
 from mgba_mcp.games import GameProfile
 
-# rcrex/profile.py is one level below the repo root (unlike src/mgba_mcp/games.py).
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
+# games/rcrex/profile.py is two levels below the repo root.
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 
 class RCREXProfile(GameProfile):

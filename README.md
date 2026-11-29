@@ -2,13 +2,19 @@
 
 MCP (Model Context Protocol) server for the [mGBA](https://mgba.io/) emulator — programmatic control of Game Boy Advance emulation. Windows-first, GBA-focused.
 
+## History
+
+This project started as a fork of an mGBA MCP project that has been inactive for about a year. It has since been substantially rebuilt — multi-game profile architecture, persistent session bridge, game-neutral core — and is now a distinct project developed on its own terms.
+
 ### Architecture: game-neutral core + per-game folders
 
 The code is split into two layers:
 
 - **Core (`src/mgba_mcp/`)** — game-neutral: the mGBA launcher/emulator wrapper, session bridge, MCP tool registry, and offline ROM tools. It knows nothing about any specific game.
-- **Game folders (for example, `rcrex/`)** — one folder per game, each containing a `profile.py` with a `GameProfile` subclass. Game-specific tools are auto-discovered from the profile's public methods (schema derived from type hints; override with a method-level `__mcp_schema__` for byte-exact schemas), and game-specific test assertions live in `<folder>/tests/`. Discovery happens at server startup: any directory under the project root containing a `profile.py` is registered (`template/` is excluded); duplicate tool names or game IDs fail fast with a clear error.
+- **Game folders (for example, `games/rcrex/`)** — one folder per game under the `games/` directory, each containing a `profile.py` with a `GameProfile` subclass. Game-specific tools are auto-discovered from the profile's public methods (schema derived from type hints; override with a method-level `__mcp_schema__` for byte-exact schemas), and game-specific test assertions live in `<folder>/tests/`. Discovery happens at server startup: any directory under `games/` containing a `profile.py` is registered (`template/` is excluded); duplicate tool names or game IDs fail fast with a clear error.
 - **`template/`** — a copy-and-modify starting point for adding your own game (never edit it in place; discovery skips it).
+
+Note: all mentions of RCREX (`games/rcrex/`) in this README are game-specific. They refer to scripts built for River City Ransom EX, not to the core; the core has no dependency on them and works identically with any other registered game folder.
 
 The server speaks MCP over **stdio** and exposes 65 tools in two modes:
 
@@ -37,7 +43,7 @@ The public repository does **not** include the mGBA binary (it is gitignored). B
 |---|---|
 | mGBA executable | `MGBA_PATH` system environment variable |
 
-Everything else the server needs (Lua bridge, JSON codec) ships with this repository. Adding a game only requires creating a folder in the project root — see [Adding a new game](#adding-a-new-game).
+Everything else the server needs (Lua bridge, JSON codec) ships with this repository. Adding a game only requires creating a folder in the project root — see [Adding a new game script](#adding-a-new-game-script).
 
 Every automated cold-boot launch passes `-l 0` (no log window) and sets `SDL_AUDIODRIVER=dummy`.
 
@@ -54,9 +60,9 @@ When a call omits `rom_path`, the server resolves the ROM in this order (first m
 
 Test harnesses (`tests/`) resolve their game via `mgba_mcp.games.resolve_test_rom`: the single registered profile's default plus its slot.
 
-### Adding a new game
+### Adding a new game script
 
-1. Copy the `template/` folder to the project root and rename it (for example, `template` → `mygame`).
+1. Copy the `template/` folder into the `games/` directory and rename it (for example, `template` → `games/mygame`).
 2. Edit `profile.py`: set `GAME_ID`, `DEFAULT_ROM`, and optionally `DEFAULT_SLOT`.
 3. Add custom tools as public, fully-annotated methods of the profile class; return `CallToolResult`. Int parameters accept ints or `"0x…"` hex strings automatically. Override a tool's schema with a method-level `__mcp_schema__` dict if you need byte-exact compatibility.
 4. Restart the server — tools are discovered at startup; duplicate names fail fast.
@@ -75,7 +81,7 @@ All integer arguments accept either a JSON number or an `0x`-prefixed hex string
 | `mgba_read_memory` | Read individual bytes at GBA core addresses after N frames (up to 64 addresses). Returns a value per address plus a screenshot. |
 | `mgba_read_range` | Read a contiguous core-memory range via the fast `readRange` API (max 8192 bytes, default 256; default 30 frames). Cartridge core addresses are ROM-file-linear (`0x08000000` = file offset 0). |
 | `mgba_dump_oam` | Dump all 40 GBA OAM sprite objects (Y, X-char, tile id, attr0 flags, hidden/visible). Default OAM base `0x04001000`. Primary tool for verifying in-game movement. |
-| `mgba_dump_entities` | Dump entity/actor hints from WRAM at a caller-supplied base (default `0x0300C200` — an unverified game-specific hint; cross-check with `mgba_read_range`). Optional `boss_flag_address`. **Game-specific: registered by the `rcrex/` profile, not core.** |
+| `mgba_dump_entities` | Dump entity/actor hints from WRAM at a caller-supplied base (default `0x0300C200` — an unverified game-specific hint; cross-check with `mgba_read_range`). Optional `boss_flag_address`. **Game-specific: registered by the `games/rcrex/` profile, not core.** |
 | `mgba_run_lua` | Run custom Lua inside the emulated process. The preamble provides the `json` codec, `write_output(tbl)` and `mgba_mcp_finish()` (which **must** be called when done or the run is classified as timed out). Frame-gated work via `callbacks:add('frame', …)`. Timeout default 30 s (min 10 s). |
 | `mgba_run_sequence` | Capture a run: N frames with up to 5 periodic screenshots and GBA-OAM freeze detection (≥60 frames without OAM change). No timed inputs, no file savestates. |
 | `mgba_save_slot` | Save core state to mGBA slot 0–9 after N frames. Slots persist as `<rom>.ss<n>` next to the ROM and can be loaded by a later, separate cold boot — use for step checkpointing. |
@@ -86,7 +92,7 @@ All integer arguments accept either a JSON number or an `0x`-prefixed hex string
 
 | Tool | Description |
 |---|---|
-| `mgba_xxd` | Hex dump of ROM file bytes. `disassemble=true` is GB/LR35902-only and auto-rejects GBA images (header byte 0x78) — use Ghidra for ARM. |
+| `mgba_xxd` | Hex dump of ROM file bytes. `disassemble=true` is GB/LR35902-only and auto-rejects GBA images (header byte 0x78). |
 | `mgba_search_bytes` | Search a hex byte pattern in the ROM file; returns matching offsets with context. |
 
 ### Persistent session tools
@@ -126,43 +132,106 @@ Start with `mgba_session_start` (optionally loading a slot at start; at most one
 
 ### Example calls
 
-All integer arguments accept either a JSON number or an `0x`-prefixed hex string, so callers can use whichever format is most convenient (for example, `"start_address": 50381312` or `"start_address": "0x0300C200"`). All `rom_path` arguments are optional and resolve per the [default-ROM resolution order](#configuration-setup).
+**Argument conventions.** All integer arguments accept either a JSON number or an `0x`-prefixed hex string, so callers can use whichever format is most convenient (for example, `"start_address": 50381312` or `"start_address": "0x0300C200"`). All `rom_path` arguments are optional and resolve per the [default-ROM resolution order](#configuration-setup).
+
+**Calling tools directly (without an LLM agent).** For Python code, use the built-in client — it handles server launch, the JSON-RPC handshake, and response parsing for you:
+
+```python
+from mgba_mcp import MCPClient
+
+with MCPClient() as client:
+    result = client.call("mgba_run", {"frames": 120})
+    print(result.text)            # tool output text
+    for img in result.images:     # screenshot PNG bytes, when present
+        ...
+```
+
+`MCPClient()` starts the server itself; `client.call(name, arguments)` sends one call and returns a `ToolResult` with `.text`, `.images`, `.is_error`, and `.raw`. Any tool that drives mGBA requires `MGBA_PATH` to be set. A complete working example is in [`examples/direct_call.py`](examples/direct_call.py).
+
+To drive the server from non-Python code, speak JSON-RPC over stdio: start it with `python -m mgba_mcp.server` (or the `mgba-mcp` console script), then send one request per line and read one response per line.
+
+1. Initialize (required before any tool call):
 
 ```json
-{ "rom_path": "/path/to/game.gba", "frames": 120 }
+{ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": { "name": "my-client", "version": "1.0" } } }
 ```
-→ `mgba_run`: run 120 frames (~2 s) from cold boot and capture a screenshot.
+
+The server replies with a result; then send the `initialized` notification (no `id`, no response expected):
+
+```json
+{ "jsonrpc": "2.0", "method": "initialized" }
+```
+
+2. Call tools — one JSON-RPC request per call:
+
+```json
+{ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": "mgba_run", "arguments": { "frames": 120 } } }
+```
+
+The response's `result.content` carries the tool output as an array of content objects: `text` entries hold strings, and image entries (e.g. from screenshots) carry base64-encoded PNG data with a MIME type. The examples below show each call's `arguments` only; wrap them in the JSON-RPC object above to send them.
+
+A complete working client (server launch, handshake, one tool call, shutdown) is provided as [`examples/direct_call.py`](examples/direct_call.py).
+
+#### Run frames and capture a screenshot — `mgba_run` (cold boot)
+
+mGBA starts, runs N frames at real-time pace (~N/60 s wall clock), captures one screenshot, then the process is killed.
+
+```json
+{ "rom_path": "/path/to/game.gba", "frames": 120, "screenshot": true }
+```
+
+Arguments:
+- `frames` (int, default 60) — frames to run.
+- `screenshot` (boolean, default true) — capture the final screen.
+- `rom_path` (string, optional) — omitted here, it resolves per the [default-ROM resolution order](#configuration-setup).
+
+#### Read a memory range — `mgba_read_range` (cold boot)
+
+Reads a contiguous core-memory range after running N frames. Cartridge addresses are file-linear (`0x08000000` = offset 0 in the ROM file).
 
 ```json
 { "start_address": "0x0300C200", "length": 256, "frames": 30 }
 ```
-→ `mgba_read_range`: read 256 bytes at core address `0x0300C200` after 30 frames.
 
-```json
-{ }
-```
-→ `mgba_session_start`: start a persistent session on the default ROM. Follow with, for example,
+Arguments:
+- `start_address` (int or hex string, required) — starting core address.
+- `length` (int, default 256, max 8192) — bytes to read.
+- `frames` (int, default 30) — frames to run before reading.
+- `rom_path` (string, optional).
+
+#### Start a persistent session — `mgba_session_start`
+
+Launches one mGBA instance with the Lua bridge and keeps it alive across calls (no cold boot per call). Real-time pacing applies.
+
+Arguments:
+- `rom_path` (string, optional).
+- `slot` (int 0–9 or null, optional) — load this slot at start.
+
+#### Write a byte in the session — `mgba_session_write8` (state-mutating)
 
 ```json
 { "address": "0x0300C200", "value": "0x42" }
 ```
-→ `mgba_session_write8`: write byte 0x42 to core address `0x0300C200` (state-mutating), then
 
-```json
-{ }
-```
-→ `mgba_screenshot`: capture the current screen, and finally
+Arguments:
+- `address` (int or hex string) — absolute core address; alternatively use `domain` + `offset`.
+- `value` (int 0–255, required) — byte to write.
 
-```json
-{ }
-```
-→ `mgba_session_stop`: stop the session.
+#### Capture a screenshot from the session — `mgba_screenshot`
+
+No arguments. The response returns the current screen as image content.
+
+#### Stop the session — `mgba_session_stop`
+
+No arguments. Kills the mGBA process tree and closes the bridge socket; idempotent. Do not leave sessions running across unrelated work.
+
+Typical direct-usage sequence: `mgba_session_start` → several `mgba_session_*` calls → `mgba_screenshot` → `mgba_session_stop`.
 
 ## Known limitations (final build)
 
 - **No input injection** — all `emu` key methods are dead in this binary. Use OS-level SendInput for gameplay.
-- **No frame-advance API** (`step`/`runFrame` dead) — real-time pacing: N frames = N/60 s wall clock, always (including sessions).
-- **File-based savestates corrupt** in this build — use mGBA slots instead.
+- **No frame-advance API** (`step`/`runFrame` dead in this binary) — real-time pacing: N frames = N/60 s wall clock, always (including sessions). Frame advance, pause and unpause require mGBA 0.12.0 or later; the original mGBA author has confirmed these are planned for 0.12.0, so they may become available after an upgrade.
+- **File-based state loading is broken** in this mGBA build (`mgba_session_load_state_file` silently no-ops — upstream issue); use mGBA slots for reliable save/restore.
 - mGBA writes `<rom>.ss<n>` next to the ROM and its own config to `%APPDATA%\mGBA`.
 
 ## GBA memory addresses
@@ -225,6 +294,10 @@ Practical notes for agents using this server:
 - **State-mutating calls** (`mgba_run` with `screenshot`, writes, slot saves, reset) are not reversible except via mGBA slots — the convention is to save to a slot before mutating work.
 - **Game-specific tools** (like `mgba_dump_entities`) only appear when their game folder's profile is registered; if a tool you expect is missing, check which games are present in the project root.
 
+### Screenshot image recognition
+
+Tools such as `mgba_screenshot` (and `mgba_run` with `screenshot`) return game screenshots as image content in the tool result. For the LLM to recognize them, your inference engine must support vision: if you run the model locally with llama.cpp or another engine, it must be loaded with a multimodal projector (`mmproj`) alongside the model (for example, via the `--vision` flag pointing at the projector file). Without image support, the agent can still use all tools but cannot see screenshots — in that case reason about game state through memory reads instead (for example, `mgba_read_range`, `mgba_dump_oam`).
+
 ## Testing
 
 **Run everything:**
@@ -242,7 +315,7 @@ Each suite also has its own runner if you want to execute one directly:
 python tests/test_emulator.py     # wrapper-level tests (PNG validation + emulator runs)
 python tests/test_mcp_tools.py    # comprehensive eval tests of MCP tool functionality
 python tests/test_session_api.py  # full session API coverage
-python rcrex/tests/test_rcrex.py  # game-specific assertions (entity layout, hint addresses, slot baselines)
+python games/rcrex/tests/test_rcrex.py  # game-specific assertions (entity layout, hint addresses, slot baselines)
 ```
 
 Test harnesses resolve their game via `mgba_mcp.games.resolve_test_rom`: the single registered game profile's default is used; if nothing is configured the harness fails fast with a clear message (no silent game switching). Game-specific assertions live in each game folder's `tests/` and skip automatically when the active game is not that profile's.

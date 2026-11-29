@@ -22,7 +22,7 @@
     "mgba_read_memory": "bytes at GBA core addresses",
     "mgba_read_range": "contiguous core range via fast readRange (max 8192 B); cartridge core addr = file-linear from 0x08000000",
     "mgba_dump_oam": "all 40 GBA OAM sprite objects (movement verification per PLAN §13.7)",
-    "mgba_dump_entities": "WRAM entity hints at caller-supplied base (boss flag optional, default OFF); game-specific tool — registered by the rcrex/ game profile (not core)",
+    "mgba_dump_entities": "WRAM entity hints at caller-supplied base (boss flag optional, default OFF); game-specific tool — registered by the games/rcrex/ game profile (not core)",
     "mgba_run_lua": "custom Lua with json/write_output/mgba_mcp_finish helpers",
     "mgba_xxd": "offline ROM hex dump; disassemble = GB/LR35902 only (auto-rejects GBA images)",
     "mgba_search_bytes": "offline byte-pattern search in the ROM file",

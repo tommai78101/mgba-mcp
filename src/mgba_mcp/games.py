@@ -54,11 +54,14 @@ class ProfileStartupError(RuntimeError):
 def load_profiles(root: Path | None = None) -> dict[str, GameProfile]:
     """Scan *root* for game folders and return ``{GAME_ID: profile_class}``.
 
+    The default root is the project's ``games/`` directory: one subfolder per
+    game, each containing a ``profile.py``.
+
     Raises ProfileStartupError on: zero or multiple subclasses in one
     profile.py, duplicate GAME_IDs, or non-unique tool names (across core +
     profiles — core names are checked by the caller).
     """
-    root = Path(root) if root is not None else PROJECT_ROOT
+    root = Path(root) if root is not None else PROJECT_ROOT / "games"
     if str(root) not in sys.path:
         sys.path.insert(0, str(root))
 

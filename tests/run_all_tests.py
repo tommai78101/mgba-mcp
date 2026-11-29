@@ -10,7 +10,7 @@ Suites (run sequentially; each drives a live mGBA where applicable):
     emulator     tests/test_emulator.py            (cold boots, ~30-60 s)
     mcp_tools    tests/test_mcp_tools.py           (cold boots, ~60 s)
     session_api  tests/test_session_api.py         (persistent session, ~120 s)
-    rcrex        rcrex/tests/test_rcrex.py         (game-specific, ~120 s)
+    rcrex        games/rcrex/tests/test_rcrex.py   (game-specific, ~120 s)
 
 Game resolution is handled by each suite's own resolver (single registered
 game profile's default). No arguments needed for a standard checkout.
@@ -61,7 +61,7 @@ def main() -> int:
         ("emulator", ["tests/test_emulator.py"]),
         ("mcp_tools", ["tests/test_mcp_tools.py"]),
         ("session_api", ["tests/test_session_api.py"]),
-        ("rcrex", ["rcrex/tests/test_rcrex.py"]),
+        ("rcrex", ["games/rcrex/tests/test_rcrex.py"]),
     ]
 
     wanted = set(sys.argv[1:])

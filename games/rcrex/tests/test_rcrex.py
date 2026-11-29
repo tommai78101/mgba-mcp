@@ -5,13 +5,13 @@ entity-table layout, slot baselines) and must not run against other games' ROMs.
 They are discovered via the registered game profiles: if the resolved test ROM does
 not match a registered profile's DEFAULT_ROM basename, the file skips with a message.
 
-Run directly: .venv/Scripts/python.exe rcrex/tests/test_rcrex.py
+Run directly: .venv/Scripts/python.exe games/rcrex/tests/test_rcrex.py
 """
 
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).parent.parent.parent / "src"))
+sys.path.insert(0, str(Path(__file__).parents[4] / "src"))
 
 from mgba_mcp.emulator import MGBAEmulator  # noqa: E402
 from mgba_mcp.games import get_profiles, resolve_test_rom, _normalize_name  # noqa: E402

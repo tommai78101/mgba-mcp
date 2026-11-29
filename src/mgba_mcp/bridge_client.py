@@ -260,7 +260,7 @@ class BridgeClient:
     def checksum(self, ctype: int = 0):
         return self.rpc("checksum", {"type": ctype})
 
-    def save_state_file(self, path: str, flags: int = 31):
+    def save_state_file(self, path: str, flags: int = 0):
         return self.rpc("save_state_file", {"path": assert_r1_path(path), "flags": flags})
 
     def load_state_file(self, path: str, flags: int = 29):

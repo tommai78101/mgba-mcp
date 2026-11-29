@@ -607,22 +607,24 @@ def _list_tools() -> list[Tool]:
         ),
         Tool(
             name="mgba_session_save_state_file",
-            description=("Save core state to a file (emu:saveStateFile). On this build the file API is broken — "
-                         "it writes a PNG blob, not a savestate (V4); use mgba_session_save_slot instead. "
+            description=("Save core state to a file (emu:saveStateFile). On this build flag bit 0 (1) makes mGBA "
+                         "write a PNG screenshot instead of the savestate — use flags=0 for state only. Loading is "
+                         "broken in this mGBA build; use mgba_session_save_slot for reliable save/restore. "
                          "Path under <root>/tmp."),
             inputSchema={
                 "type": "object",
                 "properties": {
                     "path": {"type": "string", "description": "Absolute path under <root>/tmp (R1)."},
-                    "flags": {"type": ["integer", "string"], "default": 31, "description": "Save flags (1=state, 2=screenshot, 4=audio)."},
+                    "flags": {"type": ["integer", "string"], "default": 0, "description": "Save flags; bit 0 (1) requests a PNG screenshot instead of the state. Use 0 for state only."},
                 },
                 "required": ["path"],
             },
         ),
         Tool(
             name="mgba_session_load_state_file",
-            description=("Load core state from a file (emu:loadStateFile). On this build it silently no-ops (V9); "
-                         "use mgba_session_load_slot instead. Path under <root>/tmp."),
+            description=("Load core state from a file (emu:loadStateFile). Broken in this mGBA build — it silently "
+                         "no-ops for every flag value (verified across sessions); use mgba_session_load_slot instead. "
+                         "Path under <root>/tmp."),
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -1546,7 +1548,9 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> CallToolResult:
 
     elif name in ("mgba_session_save_state_file", "mgba_session_load_state_file"):
         path = arguments.get("path")
-        flags = parse_int(arguments.get("flags", 31 if "save" in name else 29), "flags")
+        # save defaults to 0 (state only — bit 0 requests a PNG screenshot on this build);
+        # load flags are ignored by mGBA here but kept for API completeness
+        flags = parse_int(arguments.get("flags", 0 if "save" in name else 29), "flags")
         res, err = await _session_call(lambda s: getattr(s, name.replace("mgba_session_", ""))(path, flags))
         if err is not None:
             return err
