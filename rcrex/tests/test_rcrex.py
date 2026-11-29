@@ -213,7 +213,7 @@ def test_slot_baseline_reads():
 def run_all_tests():
     """Run all game-specific tests."""
     if not ROM_PATH.exists():
-        print("ERROR: no test ROM configured (see MGBA_MCP_TEST_ROM or a registered game profile)")
+        print("ERROR: no game profile registers a default to test")
         return []
 
     tests = [

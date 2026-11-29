@@ -15,8 +15,8 @@ test run launches the emulator once and exercises the whole session surface:
   * generated Lua templates never call dead APIs (IRON RULE D5)
 
 Game-specific assertions (slot baselines, hint addresses) live in per-game
-test folders. Test ROM/slot resolution follows the §4.5 resolver
-in mgba_mcp.games: MGBA_MCP_TEST_ROM → registered game profile's default.
+test folders. Game resolution for tests uses the resolver in mgba_mcp.games
+(single registered game profile's default + slot).
 
 Run directly: .venv/Scripts/python.exe tests/test_session_api.py
 """
@@ -41,7 +41,7 @@ def validate_png(data: bytes) -> bool:
     return ok is not None
 
 PROJECT_ROOT = Path(__file__).parent.parent
-# §4.5 resolver: MGBA_MCP_TEST_ROM env var → registered game profile's default ROM + slot.
+# Resolver: single registered game profile's default ROM + slot.
 ROM_PATH, SLOT_NUMBER = resolve_test_rom()
 SAVESTATE_PATH = None
 if SLOT_NUMBER is not None:
@@ -397,7 +397,7 @@ def test_templates_do_not_call_dead_apis():
 
 def run_all_tests():
     if not ROM_PATH.exists():
-        print("ERROR: no test ROM configured (see MGBA_MCP_TEST_ROM or a registered game profile)")
+        print("ERROR: no game profile registers a default to test")
         return []
     if SAVESTATE_PATH is not None and not SAVESTATE_PATH.exists():
         print(f"WARNING: savestate missing ({SAVESTATE_PATH}); slot load will be skipped")

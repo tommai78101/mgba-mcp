@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import importlib
 import inspect
-import os
 import re
 import sys
 import types as _types
@@ -40,7 +39,7 @@ class GameProfile(ABC):
 
     GAME_ID: str = ""                     # unique slug per game; used in errors and duplicate checks
     DEFAULT_ROM: Path | None = None       # optional default ROM for this game; only usable if it exists
-    DEFAULT_SLOT: int | None = None       # optional default slot for the test harness (§4.5)
+    DEFAULT_SLOT: int | None = None       # optional default slot for the test harness
 
 
 def _normalize_name(name: str) -> str:
@@ -105,44 +104,21 @@ def get_profiles() -> dict[str, GameProfile]:
     return _profiles
 
 
-def _test_slot_env() -> int | None:
-    """MGBA_MCP_TEST_SLOT env var → optional slot for slot-anchored tests (§4.5)."""
-    raw = os.environ.get("MGBA_MCP_TEST_SLOT")
-    if not raw:
-        return None
-    try:
-        return int(raw)
-    except ValueError:
-        raise RuntimeError(f"MGBA_MCP_TEST_SLOT must be an integer slot (0-9): {raw!r}")
-
-
 def resolve_test_rom() -> tuple[Path, int | None]:
-    """Resolve the test ROM + optional slot for test harnesses (§4.5).
+    """Resolve the test ROM + optional slot for test harnesses.
 
-    1. env var MGBA_MCP_TEST_ROM (explicit override; pair with MGBA_MCP_TEST_SLOT);
-    2. otherwise the single registered profile's DEFAULT_ROM + its DEFAULT_SLOT —
-       multiple profiles registering defaults fails fast (user must set the env var);
-    3. otherwise fail fast. No silent game switching.
+    The single registered profile's DEFAULT_ROM + its DEFAULT_SLOT is used; multiple
+    profiles registering defaults, or none at all, fails fast. No silent game switching.
 
     Returns (rom_path, slot_or_None). Raises RuntimeError with a clear message on failure.
     """
-    env_rom = os.environ.get("MGBA_MCP_TEST_ROM")
-    if env_rom:
-        rom = Path(env_rom)
-        if not rom.exists():
-            raise RuntimeError(f"MGBA_MCP_TEST_ROM points to a missing file: {env_rom}")
-        return rom, _test_slot_env()
     profiles = get_profiles()
     defaults = [p for p in profiles.values() if p.DEFAULT_ROM is not None and p.DEFAULT_ROM.exists()]
     if len(defaults) > 1:
         names = ", ".join(p.GAME_ID for p in defaults)
-        raise RuntimeError(
-            f"multiple game profiles register default ROMs ({names}); "
-            "set MGBA_MCP_TEST_ROM to pick one")
+        raise RuntimeError(f"multiple game profiles register default ROMs ({names})")
     if not defaults:
-        raise RuntimeError(
-            "no test ROM configured; set MGBA_MCP_TEST_ROM or register a game profile "
-            "with DEFAULT_ROM")
+        raise RuntimeError("no game profile registers a default to test")
     return defaults[0].DEFAULT_ROM, defaults[0].DEFAULT_SLOT
 
 

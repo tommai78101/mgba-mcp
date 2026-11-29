@@ -1,17 +1,13 @@
 """Unit tests for pure (no-mGBA) MCP tools via server.call_tool (C1 regression suite).
 
-Uses the in-repo GBA BIOS as the fixture file: xxd/search_bytes are pure file tools,
-and a non-ROM binary keeps core tests game-neutral (no ROM path references).
+xxd/search_bytes are pure file tools, so tests use synthetic fixture data in a
+temp dir — no repo files are needed.
 """
 import asyncio
 
 from mcp.types import CallToolResult
 
 from mgba_mcp.server import call_tool as _call_tool
-from pathlib import Path
-
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-BIOS_PATH = PROJECT_ROOT / "bios" / "gba_bios.bin"
 
 
 def call_tool(name: str, args: dict):
@@ -66,9 +62,11 @@ def test_expand_bitmask_out_of_range():
     assert "must be in [0, 1023]" in text
 
 
-def test_xxd_dump_matches_file_bytes():
-    data = BIOS_PATH.read_bytes()[:32]
-    ok, text = call_tool("mgba_xxd", {"rom_path": str(BIOS_PATH), "offset": 0, "length": 32})
+def test_xxd_dump_matches_file_bytes(tmp_path: Path):
+    data = bytes(range(32))
+    path = tmp_path / "fixture.bin"
+    path.write_bytes(data)
+    ok, text = call_tool("mgba_xxd", {"rom_path": str(path), "offset": 0, "length": 32})
     assert not ok, text
     # xxd emits one line per 16 bytes; check both lines against the file content
     for i in (0, 16):
@@ -87,29 +85,37 @@ def test_xxd_disassemble_rejects_gba_image(tmp_path: Path):
     assert "LR35902 does not apply" in text
 
 
-def test_xxd_disassemble_allowed_for_non_gba():
-    ok, text = call_tool("mgba_xxd", {"rom_path": str(BIOS_PATH), "offset": 0, "length": 16,
+def test_xxd_disassemble_allowed_for_non_gba(tmp_path: Path):
+    path = tmp_path / "fixture.bin"
+    path.write_bytes(bytes(range(16)))
+    ok, text = call_tool("mgba_xxd", {"rom_path": str(path), "offset": 0, "length": 16,
                                       "disassemble": True})
     assert not ok, text
     assert "Hex dump" in text
 
 
-def test_search_bytes_finds_pattern():
-    pattern = BIOS_PATH.read_bytes()[:4].hex(" ")
-    ok, text = call_tool("mgba_search_bytes", {"rom_path": str(BIOS_PATH), "pattern": pattern})
+def test_search_bytes_finds_pattern(tmp_path: Path):
+    path = tmp_path / "fixture.bin"
+    path.write_bytes(bytes(range(16)))
+    pattern = bytes(range(4)).hex(" ")
+    ok, text = call_tool("mgba_search_bytes", {"rom_path": str(path), "pattern": pattern})
     assert not ok, text
     assert "match(es)" in text
     assert "0x000000" in text
 
 
-def test_search_bytes_no_match():
-    ok, text = call_tool("mgba_search_bytes", {"rom_path": str(BIOS_PATH),
+def test_search_bytes_no_match(tmp_path: Path):
+    path = tmp_path / "fixture.bin"
+    path.write_bytes(bytes(range(16)))
+    ok, text = call_tool("mgba_search_bytes", {"rom_path": str(path),
                                                "pattern": "DE AD BE EF"})
     assert not ok, text
     assert "found 0 match(es)" in text
 
 
-def test_search_bytes_bad_hex_pattern():
-    ok, text = call_tool("mgba_search_bytes", {"rom_path": str(BIOS_PATH), "pattern": "ZZ ZZ"})
+def test_search_bytes_bad_hex_pattern(tmp_path: Path):
+    path = tmp_path / "fixture.bin"
+    path.write_bytes(bytes(range(16)))
+    ok, text = call_tool("mgba_search_bytes", {"rom_path": str(path), "pattern": "ZZ ZZ"})
     assert ok, text
     assert "Invalid hex pattern" in text

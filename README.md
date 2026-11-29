@@ -7,7 +7,7 @@ MCP (Model Context Protocol) server for the [mGBA](https://mgba.io/) emulator �
 The code is split into two layers:
 
 - **Core (`src/mgba_mcp/`)** — game-neutral: the mGBA launcher/emulator wrapper, session bridge, MCP tool registry, and offline ROM tools. It knows nothing about any specific game.
-- **Game folders (e.g. `rcrex/`)** — one folder per game, each containing a `profile.py` with a `GameProfile` subclass. Game-specific tools are auto-discovered from the profile's public methods (schema derived from type hints; override with a method-level `__mcp_schema__` for byte-exact schemas), and game-specific test assertions live in `<folder>/tests/`. Discovery happens at server startup: any directory under the project root containing a `profile.py` is registered (`template/` is excluded); duplicate tool names or game IDs fail fast with a clear error.
+- **Game folders (for example, `rcrex/`)** — one folder per game, each containing a `profile.py` with a `GameProfile` subclass. Game-specific tools are auto-discovered from the profile's public methods (schema derived from type hints; override with a method-level `__mcp_schema__` for byte-exact schemas), and game-specific test assertions live in `<folder>/tests/`. Discovery happens at server startup: any directory under the project root containing a `profile.py` is registered (`template/` is excluded); duplicate tool names or game IDs fail fast with a clear error.
 - **`template/`** — a copy-and-modify starting point for adding your own game (never edit it in place; discovery skips it).
 
 The server speaks MCP over **stdio** and exposes 65 tools in two modes:
@@ -33,11 +33,11 @@ This installs the `mgba-mcp` console script (equivalently: `python -m mgba_mcp.s
 
 The public repository does **not** include the mGBA binary (it is gitignored). Before running, create the system environment variable `MGBA_PATH` pointing to your mGBA executable (version ≥ 0.10.0 required):
 
-| Item | Location / override |
+| Item | Where it comes from |
 |---|---|
-| mGBA executable | `MGBA_PATH` system env var — falls back to `<root>/build-win64/mGBA.exe`, then `mGBA.exe` / `mgba-sdl.exe` / `mgba-qt` on PATH |
-| JSON codec | `<root>/lua/json.lua` — required, copied into each run's scratch dir |
-| Session bridge | `<root>/lua/bridge_ext.lua` — required for session tools |
+| mGBA executable | `MGBA_PATH` system environment variable |
+
+Everything else the server needs (Lua bridge, JSON codec) ships with this repository. Adding a game only requires creating a folder in the project root — see [Adding a new game](#adding-a-new-game).
 
 Every automated cold-boot launch passes `-l 0` (no log window) and sets `SDL_AUDIODRIVER=dummy`.
 
@@ -52,11 +52,11 @@ When a call omits `rom_path`, the server resolves the ROM in this order (first m
 3. **Single registered profile's default** — if exactly one game profile registers an existing `DEFAULT_ROM`, it is used.
 4. **Error** — otherwise the call fails with a clear message asking for an explicit path. This is deliberate: no silent game switching when multiple games are registered.
 
-Test harnesses (`tests/`) use the same rule, extended with two env vars: `MGBA_MCP_TEST_ROM` (explicit override) and `MGBA_MCP_TEST_SLOT` (slot for slot-anchored tests).
+Test harnesses (`tests/`) resolve their game via `mgba_mcp.games.resolve_test_rom`: the single registered profile's default plus its slot.
 
 ### Adding a new game
 
-1. Copy the `template/` folder to the project root and rename it, e.g. `template` → `mygame`.
+1. Copy the `template/` folder to the project root and rename it (for example, `template` → `mygame`).
 2. Edit `profile.py`: set `GAME_ID`, `DEFAULT_ROM`, and optionally `DEFAULT_SLOT`.
 3. Add custom tools as public, fully-annotated methods of the profile class; return `CallToolResult`. Int parameters accept ints or `"0x…"` hex strings automatically. Override a tool's schema with a method-level `__mcp_schema__` dict if you need byte-exact compatibility.
 4. Restart the server — tools are discovered at startup; duplicate names fail fast.
@@ -65,7 +65,7 @@ Game-specific tests go in `<game_id>/tests/`; they skip automatically when the r
 
 ## MCP tools
 
-All integer arguments accept either a JSON number or an `0x`-prefixed hex string (e.g. `60` or `"0x3C"`), so callers can use whichever format is most convenient.
+All integer arguments accept either a JSON number or an `0x`-prefixed hex string (for example, `60` or `"0x3C"`), so callers can use whichever format is most convenient.
 
 ### Per-call tools (cold boot each time)
 
@@ -126,7 +126,7 @@ Start with `mgba_session_start` (optionally loading a slot at start; at most one
 
 ### Example calls
 
-All integer arguments accept either a JSON number or an `0x`-prefixed hex string, so callers can use whichever format is most convenient (e.g. `"start_address": 50381312` or `"start_address": "0x0300C200"`). All `rom_path` arguments are optional and resolve per the [default-ROM resolution order](#configuration-setup).
+All integer arguments accept either a JSON number or an `0x`-prefixed hex string, so callers can use whichever format is most convenient (for example, `"start_address": 50381312` or `"start_address": "0x0300C200"`). All `rom_path` arguments are optional and resolve per the [default-ROM resolution order](#configuration-setup).
 
 ```json
 { "rom_path": "/path/to/game.gba", "frames": 120 }
@@ -141,7 +141,7 @@ All integer arguments accept either a JSON number or an `0x`-prefixed hex string
 ```json
 { }
 ```
-→ `mgba_session_start`: start a persistent session on the default ROM. Follow with e.g.
+→ `mgba_session_start`: start a persistent session on the default ROM. Follow with, for example,
 
 ```json
 { "address": "0x0300C200", "value": "0x42" }
@@ -212,7 +212,7 @@ mGBA-mcp is a standard MCP server, so it works with any MCP-capable LLM client o
 
 1. Install the package in the Python environment your agent uses (`pip install -e .`).
 2. Register the server in the agent's MCP configuration using [`mcp-client-config.example.json`](mcp-client-config.example.json) (fill in the `%%…%%` placeholders).
-3. Talk to it in natural language. The model sees all 65 tools with their JSON schemas and calls them as needed, e.g.:
+3. Talk to it in natural language. The model sees all 65 tools with their JSON schemas and calls them as needed, for example:
 
    - *"Run the ROM for 120 frames and screenshot."* → agent calls `mgba_run` with `frames: 120`; the returned image content is visible to vision-capable models, so game state can be inspected directly.
    - *"Check sprite positions after 120 frames."* → `mgba_dump_oam`, then reason about the OAM coordinates.
@@ -234,7 +234,7 @@ python tests/run_all_tests.py                 # all suites (unit + integration +
 python tests/run_all_tests.py unit emulator   # run a subset of named suites
 ```
 
-`tests/run_all_tests.py` runs the five suites sequentially and reports PASS/FAIL for each; it exits 0 only if every selected suite passes. Available suites: `unit`, `emulator`, `mcp_tools`, `session_api`, `rcrex`. Sequential execution is deliberate — the integration suites drive a live mGBA in real time (seconds per run) and share the session port, so they can't run in parallel.
+`tests/run_all_tests.py` runs the five suites sequentially and reports PASS/FAIL for each; it exits 0 only if every selected suite passes. Available suites: `unit`, `emulator`, `mcp_tools`, `session_api`, `rcrex`. Sequential execution is deliberate — the integration suites drive a live mGBA in real time (seconds per run) and share the session port, so they cannot run in parallel.
 
 Each suite also has its own runner if you want to execute one directly:
 
@@ -245,8 +245,8 @@ python tests/test_session_api.py  # full session API coverage
 python rcrex/tests/test_rcrex.py  # game-specific assertions (entity layout, hint addresses, slot baselines)
 ```
 
-Test ROM and slot resolution lives in `mgba_mcp.games.resolve_test_rom`: the `MGBA_MCP_TEST_ROM` env var wins; otherwise the single registered game profile's `DEFAULT_ROM` + `DEFAULT_SLOT` is used; if nothing is configured the harness fails fast with a clear message (no silent game switching). Game-specific assertions live in each game folder's `tests/` and skip automatically when the resolved test ROM is not that game's registered default.
+Test harnesses resolve their game via `mgba_mcp.games.resolve_test_rom`: the single registered game profile's default is used; if nothing is configured the harness fails fast with a clear message (no silent game switching). Game-specific assertions live in each game folder's `tests/` and skip automatically when the active game is not that profile's.
 
-Emulation tests require a working checkout (mGBA binary + ROM).
+Emulation tests require a working checkout (mGBA binary).
 
 > **Why pytest only for unit tests?** The pure-unit test files under `tests/unit/` are fast and side-effect-free, so they use standard `pytest`. The integration harnesses keep their self-contained runners: they drive a live mGBA in real time, where standard discovery and parallelism provide little benefit.

@@ -1,7 +1,7 @@
 """Unit tests for src/mgba_mcp/games.py (PLAN_C C3).
 
-Discovery scan, tool auto-discovery, duplicate-name detection, and resolve_rom()
-against all four §4.4 rules — using fake profile directories under a temp root.
+Discovery scan, tool auto-discovery, and duplicate-name detection — using fake
+profile directories under a temp root.
 """
 import sys
 from pathlib import Path
@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from mgba_mcp.games import (GameProfile, ProfileStartupError, all_profile_tools,
-                            derive_tool_schema, load_profiles, resolve_rom)
+                            derive_tool_schema, load_profiles)
 
 
 @pytest.fixture(autouse=True)
@@ -130,70 +130,3 @@ def test_all_profile_tools_no_duplicates_and_core_collision(tmp_path: Path):
     # a profile tool named like a core tool → startup error, no silent shadowing
     with pytest.raises(ProfileStartupError, match="duplicate tool name"):
         all_profile_tools({"mgba_fake_tool"}, profiles=p)
-
-
-# ── resolve_rom: all five §4.4 rules ────────────────────────────────────────
-
-def _profiles_with_default(tmp_path: Path, dir_name: str = "game_a",
-                           rom_name: str = "My Game (USA).gba",
-                           game_id: str = "fakea") -> dict[str, GameProfile]:
-    body = f"""
-from pathlib import Path
-from mgba_mcp.games import GameProfile
-
-class A(GameProfile):
-    GAME_ID = "{game_id}"
-    DEFAULT_ROM = Path(r"{tmp_path / rom_name}")
-"""
-    _make_profile(tmp_path, dir_name, body)
-    (tmp_path / rom_name).write_bytes(b"x")
-    p = load_profiles(root=tmp_path)
-    return {k: v for k, v in p.items() if k == game_id}
-
-
-def test_resolve_rom_rule1_explicit_request_wins(tmp_path: Path):
-    profiles = _profiles_with_default(tmp_path)
-    other = tmp_path / "other.rom"
-    other.write_bytes(b"x")
-    assert resolve_rom(str(other), profiles=profiles) == other
-
-
-def test_resolve_rom_rule2_loaded_rom_basename_match(tmp_path: Path):
-    # registered default name and the loaded ROM differ in punctuation/case but have
-    # identical normalized basenames (lowercase, alphanumerics only)
-    profiles = _profiles_with_default(tmp_path, rom_name="My Game (USA).gba")
-    loaded = tmp_path / "MY_GAME_USA.GBA"
-    loaded.write_bytes(b"x")
-    assert resolve_rom(None, active_rom=str(loaded), profiles=profiles) == \
-        profiles["fakea"].DEFAULT_ROM
-    # a loaded ROM with no matching profile must NOT trigger rule 2 (falls to rule 3 here)
-    other_loaded = tmp_path / "totally_differing.rom"
-    other_loaded.write_bytes(b"x")
-    assert resolve_rom(None, active_rom=str(other_loaded), profiles=profiles) == \
-        profiles["fakea"].DEFAULT_ROM  # rule 3 still applies
-
-
-def test_resolve_rom_rule3_single_profile_default(tmp_path: Path):
-    profiles = _profiles_with_default(tmp_path)
-    # no active ROM → the single registered default is used
-    assert resolve_rom(None, profiles=profiles) == profiles["fakea"].DEFAULT_ROM
-
-
-def test_resolve_rom_rule3_two_defaults_ambiguous(tmp_path: Path):
-    p1 = _profiles_with_default(tmp_path, dir_name="game_a", rom_name="A Game.gba",
-                                game_id="fakea")
-    p2 = _profiles_with_default(tmp_path, dir_name="game_b", rom_name="B Game.gba",
-                                game_id="fakeb")
-    combined = {**p1, **p2}
-    assert resolve_rom(None, profiles=combined) is None
-
-
-def test_resolve_rom_rule4_no_default_returns_none(tmp_path: Path):
-    # no profile registers a DEFAULT_ROM at all
-    _make_profile(tmp_path, "game_z", """
-from mgba_mcp.games import GameProfile
-class Z(GameProfile):
-    GAME_ID = "fakez"
-""")
-    p = load_profiles(root=tmp_path)
-    assert resolve_rom(None, profiles=p) is None

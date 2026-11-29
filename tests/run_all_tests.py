@@ -12,9 +12,9 @@ Suites (run sequentially; each drives a live mGBA where applicable):
     session_api  tests/test_session_api.py         (persistent session, ~120 s)
     rcrex        rcrex/tests/test_rcrex.py         (game-specific, ~120 s)
 
-Test ROM/slot resolution is handled by each suite's own resolver
-(MGBA_MCP_TEST_ROM env var -> registered game profile default). No arguments
-needed for a standard checkout. Exit code 0 only if every selected suite passes.
+Game resolution is handled by each suite's own resolver (single registered
+game profile's default). No arguments needed for a standard checkout.
+Exit code 0 only if every selected suite passes.
 """
 
 import os

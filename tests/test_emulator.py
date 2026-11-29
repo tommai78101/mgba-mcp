@@ -1,8 +1,7 @@
 """Test the MGBAEmulator wrapper (game-neutral core tests).
 
-Test ROM/slot resolution follows the §4.5 resolver in mgba_mcp.games:
-MGBA_MCP_TEST_ROM env var → registered game profile's default. Game-specific
-assertions live in per-game test folders.
+Game resolution for tests uses the resolver in mgba_mcp.games (single registered
+game profile's default + slot). Game-specific assertions live in per-game test folders.
 """
 
 import sys
